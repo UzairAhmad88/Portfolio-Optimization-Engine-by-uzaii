@@ -116,6 +116,9 @@ def create_dataset_with_records(
     valid_records: list[dict[str, Any]],
     user_id: str | None = None,
     is_shared: bool = False,
+    source_type: str = "csv_upload",
+    calendar_version: str = "2026.1",
+    adjustment_policy_version: str = "2026.1",
 ) -> DatasetModel:
     """
     Atomically persists a dataset record, its computed asset metadata,
@@ -127,12 +130,14 @@ def create_dataset_with_records(
         user_id=user_id,
         is_shared=is_shared,
         filename=filename,
-        source_type="csv_upload",
+        source_type=source_type,
         content_sha256=content_sha256,
         rows_examined=rows_examined,
         valid_rows=valid_rows,
         rejected_rows=rejected_rows,
         status="completed",
+        calendar_version=calendar_version,
+        adjustment_policy_version=adjustment_policy_version,
         errors_json=json.dumps(errors),
         warnings_json=json.dumps(warnings),
     )

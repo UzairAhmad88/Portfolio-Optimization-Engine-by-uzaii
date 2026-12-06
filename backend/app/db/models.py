@@ -18,6 +18,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -762,5 +763,280 @@ class ResearchExperimentRunModel(Base):
             return json.loads(self.summary_kpis_json)
         except Exception:
             return {}
+
+
+class PortfolioModel(Base):
+    """
+    Persistent user-owned portfolio definition and constraint configuration.
+    """
+
+    __tablename__ = "portfolios"
+
+    id = Column(String(36), primary_key=True, index=True)
+    user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    dataset_id = Column(
+        String(36),
+        ForeignKey("datasets.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    name = Column(String(120), nullable=False)
+    description = Column(Text, nullable=True)
+    constraints_json = Column(Text, nullable=True)
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+    owner = relationship("UserModel", backref="portfolios")
+    dataset = relationship("DatasetModel", backref="portfolios")
+    allocations = relationship(
+        "PortfolioAllocationModel",
+        back_populates="portfolio",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="PortfolioAllocationModel.symbol",
+    )
+
+    __table_args__ = (
+        Index("ix_portfolios_user_updated", "user_id", "updated_at"),
+    )
+
+    def get_constraints(self) -> dict[str, Any]:
+        if not self.constraints_json:
+            return {}
+        try:
+            return json.loads(self.constraints_json)
+        except Exception:
+            return {}
+
+
+class PortfolioAllocationModel(Base):
+    """
+    Individual asset weight allocation belonging to a persistent portfolio.
+    Uses fixed-precision Numeric(12, 8) for financial weights.
+    """
+
+    __tablename__ = "portfolio_allocations"
+
+    id = Column(String(36), primary_key=True, index=True)
+    portfolio_id = Column(
+        String(36),
+        ForeignKey("portfolios.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    symbol = Column(String(100), nullable=False, index=True)
+    weight = Column(Numeric(12, 8), nullable=False)
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+    portfolio = relationship("PortfolioModel", back_populates="allocations")
+
+    __table_args__ = (
+        UniqueConstraint("portfolio_id", "symbol", name="uq_portfolio_allocation_symbol"),
+        Index("ix_portfolio_allocations_portfolio_symbol", "portfolio_id", "symbol"),
+    )
+
+
+class OptimizationRunModel(Base):
+    """
+    Durable persistent record of a portfolio optimization execution.
+    """
+
+    __tablename__ = "optimization_runs"
+
+    id = Column(String(36), primary_key=True, index=True)
+    user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    portfolio_id = Column(
+        String(36),
+        ForeignKey("portfolios.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    dataset_id = Column(
+        String(36),
+        ForeignKey("datasets.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    dataset_hash = Column(String(64), nullable=True)
+    optimization_method = Column(String(64), nullable=False)
+    optimization_objective = Column(String(64), nullable=False)
+    risk_free_rate = Column(Numeric(10, 6), nullable=False, default=0.02)
+    constraints_json = Column(Text, nullable=True)
+    requested_config_json = Column(Text, nullable=False)
+    effective_config_json = Column(Text, nullable=False)
+    weights_json = Column(Text, nullable=True)
+    expected_return = Column(Numeric(14, 8), nullable=True)
+    expected_volatility = Column(Numeric(14, 8), nullable=True)
+    sharpe_ratio = Column(Numeric(14, 8), nullable=True)
+    solver_status = Column(String(50), nullable=False)
+    solver_warnings_json = Column(Text, nullable=True)
+    status = Column(String(30), nullable=False, default="completed")
+    error_message = Column(Text, nullable=True)
+    engine_version = Column(String(20), nullable=False, default="1.0.0")
+    reproducibility_json = Column(Text, nullable=True)
+    executed_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+    user = relationship("UserModel", backref="optimization_runs")
+    portfolio = relationship("PortfolioModel", backref="optimization_runs")
+    dataset = relationship("DatasetModel", backref="optimization_runs")
+
+    __table_args__ = (
+        Index("ix_optimization_runs_user_created", "user_id", "created_at"),
+    )
+
+
+class InstitutionalReportModel(Base):
+    """
+    Durable persistent record of a generated institutional report and its artifact metadata.
+    """
+
+    __tablename__ = "institutional_reports"
+
+    id = Column(String(36), primary_key=True, index=True)
+    user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    backtest_id = Column(
+        String(36),
+        ForeignKey("backtest_runs.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    optimization_run_id = Column(
+        String(36),
+        ForeignKey("optimization_runs.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    experiment_id = Column(
+        String(36),
+        ForeignKey("research_experiments.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    report_type = Column(String(50), nullable=False)
+    report_title = Column(String(200), nullable=False)
+    status = Column(String(30), nullable=False, default="completed")
+    report_version = Column(String(20), nullable=False, default="1.0.0")
+    dataset_hash = Column(String(64), nullable=True)
+    metadata_json = Column(Text, nullable=True)
+    artifact_key = Column(String(255), nullable=True)
+    artifact_sha256 = Column(String(64), nullable=True)
+    artifact_size_bytes = Column(Integer, nullable=True)
+    error_message = Column(Text, nullable=True)
+    generated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+    user = relationship("UserModel", backref="institutional_reports")
+    backtest = relationship("BacktestRunModel", backref="institutional_reports")
+    optimization_run = relationship("OptimizationRunModel", backref="institutional_reports")
+    experiment = relationship("ResearchExperimentModel", backref="institutional_reports")
+
+    __table_args__ = (
+        Index("ix_institutional_reports_user_created", "user_id", "created_at"),
+    )
+
+
+class RevokedTokenModel(Base):
+    """
+    Persistent JWT revocation denylist keyed by unique token identifier (jti).
+    """
+
+    __tablename__ = "revoked_tokens"
+
+    jti = Column(String(64), primary_key=True)
+    user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    token_type = Column(String(30), nullable=False, default="access")
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    revoked_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    reason = Column(String(100), nullable=True)
+
+
+class AuditLogModel(Base):
+    """
+    Append-only application-level security audit log.
+    """
+
+    __tablename__ = "audit_logs"
+
+    id = Column(String(36), primary_key=True, index=True)
+    user_id = Column(String(36), nullable=True, index=True)
+    event_type = Column(String(64), nullable=False, index=True)
+    action = Column(String(64), nullable=False)
+    resource_type = Column(String(64), nullable=True)
+    resource_id = Column(String(64), nullable=True)
+    outcome = Column(String(30), nullable=False)
+    correlation_id = Column(String(64), nullable=True)
+    source_ip = Column(String(64), nullable=True)
+    metadata_json = Column(Text, nullable=True)
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+        index=True,
+    )
+
+    __table_args__ = (
+        Index("ix_audit_logs_user_created", "user_id", "created_at"),
+        Index("ix_audit_logs_event_created", "event_type", "created_at"),
+    )
 
 

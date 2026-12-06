@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, model_validator
 StrategyType = Literal["target_weights", "equal_weight", "walk_forward_optimization"]
 RebalanceFrequency = Literal["buy_and_hold", "daily", "weekly", "monthly", "quarterly"]
 OptimizationObjective = Literal["min_variance", "max_sharpe"]
+ExecutionTimingConvention = Literal["signal_t_minus_1_execute_t_close"]
 
 
 class BacktestRequest(BaseModel):
@@ -105,6 +106,49 @@ class BacktestRequest(BaseModel):
         default=False,
         description="When True and snapshot_id is omitted, automatically captures an immutable dataset snapshot prior to execution.",
     )
+    execution_timing: ExecutionTimingConvention = Field(
+        default="signal_t_minus_1_execute_t_close",
+        description="Execution timing convention: signals/weights use data strictly prior to execution date t.",
+    )
+    exchange_fee_bps: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional exchange/clearing fee in basis points applied to traded notional.",
+    )
+    tax_bps: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional transaction tax in basis points applied to traded notional.",
+    )
+    fixed_fee_per_trade: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Optional fixed currency fee per traded asset leg.",
+    )
+    spread_bps: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional parametric bid-ask spread in basis points (half-spread applied to traded notional).",
+    )
+    impact_coeff_bps: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional square-root volume participation market-impact coefficient in bps.",
+    )
+    max_participation_rate: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=1.0,
+        description="Optional maximum daily dollar-volume participation threshold (e.g. 0.10 = 10% ADV) for liquidity warnings.",
+    )
+    benchmark_asset: str | None = Field(
+        default=None,
+        description="Optional benchmark asset identifier in dataset for relative performance analytics.",
+    )
 
 
     @model_validator(mode="after")
@@ -171,6 +215,20 @@ class RebalanceEvent(BaseModel):
     portfolio_value_after: float
     pre_weights: dict[str, float]
     post_weights: dict[str, float]
+    solver_status: str | None = None
+    solver_warnings: list[str] = Field(default_factory=list)
+    cash_before: float | None = None
+    cash_after: float | None = None
+    commission_cost: float | None = None
+    exchange_fee_cost: float | None = None
+    tax_cost: float | None = None
+    fixed_fee_cost: float | None = None
+    market_impact_cost: float | None = None
+    training_start_date: str | None = None
+    training_end_date: str | None = None
+    test_start_date: str | None = None
+    test_end_date: str | None = None
+    liquidity_warnings: list[str] = Field(default_factory=list)
 
 
 class BacktestSummaryMetrics(BaseModel):
@@ -202,6 +260,23 @@ class BacktestSummaryMetrics(BaseModel):
     periods_per_year: int
     effective_start_date: str
     effective_end_date: str
+    calmar_ratio_net: float | None = None
+    calmar_ratio_gross: float | None = None
+    win_rate_net: float | None = None
+    win_rate_gross: float | None = None
+    profit_factor_net: float | None = None
+    profit_factor_gross: float | None = None
+    benchmark_cumulative_return: float | None = None
+    benchmark_cagr: float | None = None
+    information_ratio: float | None = None
+    beta: float | None = None
+    alpha: float | None = None
+    tracking_error: float | None = None
+    total_commission_costs: float = 0.0
+    total_exchange_fee_costs: float = 0.0
+    total_tax_costs: float = 0.0
+    total_fixed_fee_costs: float = 0.0
+    total_market_impact_costs: float = 0.0
 
 
 class BacktestResponse(BaseModel):
@@ -231,6 +306,14 @@ class BacktestResponse(BaseModel):
     snapshot_provenance: dict[str, Any] | None = Field(
         default=None,
         description="Provenance and cryptographic verification metadata of the replayed dataset snapshot.",
+    )
+    reproducibility: dict[str, Any] | None = Field(
+        default=None,
+        description="Complete configuration and provenance metadata required to reproduce this backtest.",
+    )
+    disclosures: list[str] = Field(
+        default_factory=list,
+        description="Institutional simulation, survivorship-bias, and execution-model disclosures.",
     )
 
 

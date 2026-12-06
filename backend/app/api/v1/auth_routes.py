@@ -4,14 +4,16 @@ API endpoints for authentication, user registration, session termination, and id
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
 import os
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import get_current_active_user
+from app.auth.dependencies import extract_token, get_current_active_user
 from app.auth.schemas import (
     AuthMessageResponse,
     TokenResponse,
@@ -19,7 +21,7 @@ from app.auth.schemas import (
     UserRegisterRequest,
     UserResponse,
 )
-from app.auth.security import create_access_token
+from app.auth.security import create_access_token, decode_access_token
 from app.auth.service import (
     AccountDisabledError,
     AuthenticationError,
@@ -28,8 +30,9 @@ from app.auth.service import (
     authenticate_user,
     register_user,
 )
-from app.db.models import UserModel
+from app.db.models import RevokedTokenModel, UserModel
 from app.db.session import get_db
+from app.security.audit import record_audit_event
 
 logger = logging.getLogger("app.api.v1.auth")
 router = APIRouter(prefix="/auth", tags=["Authentication & Access Control"])
@@ -82,16 +85,40 @@ def login_endpoint(
     try:
         user = authenticate_user(session, login_req, client_identifier=client_ip)
     except RateLimitExceededError as exc:
+        record_audit_event(
+            session,
+            event_type="auth.login",
+            action="login",
+            outcome="denied",
+            source_ip=client_ip,
+            metadata={"reason": "rate_limit_exceeded"},
+        )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)
         ) from exc
     except AuthenticationError as exc:
+        record_audit_event(
+            session,
+            event_type="auth.login",
+            action="login",
+            outcome="failure",
+            source_ip=client_ip,
+            metadata={"reason": "invalid_credentials"},
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
     except AccountDisabledError as exc:
+        record_audit_event(
+            session,
+            event_type="auth.login",
+            action="login",
+            outcome="denied",
+            source_ip=client_ip,
+            metadata={"reason": "account_disabled"},
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)
         ) from exc
@@ -99,6 +126,15 @@ def login_endpoint(
     access_token = create_access_token(
         subject=user.id,
         claims={"email": user.email, "role": user.role},
+    )
+    record_audit_event(
+        session,
+        event_type="auth.login",
+        action="login",
+        outcome="success",
+        user_id=user.id,
+        resource_type="session",
+        source_ip=client_ip,
     )
 
     # Configure HttpOnly cookie for web browser session security
@@ -124,9 +160,54 @@ def login_endpoint(
     "/logout",
     response_model=AuthMessageResponse,
     summary="Log Out User",
-    description="Invalidates client session by clearing the HttpOnly access token cookie.",
+    description="Revokes the active JWT (if presented) and clears the HttpOnly access token cookie.",
 )
-def logout_endpoint(response: Response) -> AuthMessageResponse:
+def logout_endpoint(
+    raw_request: Request,
+    response: Response,
+    session: Annotated[Session, Depends(get_db)],
+) -> AuthMessageResponse:
+    token = extract_token(raw_request)
+    client_ip = raw_request.client.host if raw_request.client else "unknown"
+    if token:
+        try:
+            payload = decode_access_token(token)
+            jti = payload.get("jti")
+            sub = payload.get("sub")
+            exp_ts = payload.get("exp")
+            if jti and exp_ts:
+                # Purge expired revocation records opportunistically
+                now_utc = datetime.now(timezone.utc)
+                session.execute(
+                    delete(RevokedTokenModel).where(RevokedTokenModel.expires_at < now_utc)
+                )
+                if session.get(RevokedTokenModel, str(jti)) is None:
+                    session.add(
+                        RevokedTokenModel(
+                            jti=str(jti),
+                            user_id=str(sub) if sub else None,
+                            token_type="access",
+                            expires_at=datetime.fromtimestamp(int(exp_ts), tz=timezone.utc),
+                            revoked_at=now_utc,
+                            reason="user_logout",
+                        )
+                    )
+                record_audit_event(
+                    session,
+                    event_type="auth.token_revoked",
+                    action="logout_revoke",
+                    outcome="success",
+                    user_id=str(sub) if sub else None,
+                    resource_type="jwt",
+                    resource_id=str(jti),
+                    source_ip=client_ip,
+                    commit=False,
+                )
+                session.commit()
+        except Exception:
+            # Expired or invalid token presented on logout still clears cookie cleanly
+            pass
+
     response.delete_cookie(
         key="access_token",
         path="/",

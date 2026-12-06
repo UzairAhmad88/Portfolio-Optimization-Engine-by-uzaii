@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Database,
   SlidersHorizontal,
@@ -23,8 +23,12 @@ import {
   Info,
   CheckCircle,
   AlertTriangle,
+  FolderOpen,
+  Plus,
 } from 'lucide-react';
+import { apiClient } from '../../api/client';
 import { useDataset } from '../../context/DatasetContext';
+import type { PortfolioRecordResponse } from '../../types/api';
 import type { NavItem } from '../layout/Sidebar';
 
 interface OverviewPageProps {
@@ -33,6 +37,31 @@ interface OverviewPageProps {
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
   const { currentDataset, availableAssets, apiHealth } = useDataset();
+  const [portfolios, setPortfolios] = useState<PortfolioRecordResponse[]>([]);
+  const [portfoliosLoading, setPortfoliosLoading] = useState<boolean>(true);
+  const [portfoliosError, setPortfoliosError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const loadPortfolios = async () => {
+      setPortfoliosLoading(true);
+      setPortfoliosError(null);
+      try {
+        const list = await apiClient.listPortfolios(10, 0);
+        if (active) setPortfolios(Array.isArray(list) ? list : []);
+      } catch (err: any) {
+        if (active) setPortfoliosError(err?.message || 'Unable to load saved portfolios.');
+      } finally {
+        if (active) setPortfoliosLoading(false);
+      }
+    };
+    loadPortfolios();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const totalSavedAssets = portfolios.reduce((sum, p) => sum + p.asset_count, 0);
 
   return (
     <div className="workspace-container">
@@ -140,9 +169,95 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
             {apiHealth ? 'Online & Healthy' : 'Disconnected'}
           </div>
           <div className="metric-sub">
-            <span>FastAPI v0.5.0 • Python 3.11</span>
+            <span>FastAPI v1.0.0 • Python 3.11</span>
           </div>
         </div>
+
+        <div className="metric-card">
+          <div className="metric-label">Saved Portfolios</div>
+          <div className="metric-value font-mono">
+            {portfoliosLoading ? '—' : portfolios.length}
+          </div>
+          <div className="metric-sub">
+            {portfoliosError ? (
+              <span style={{ color: 'var(--danger)' }}>{portfoliosError}</span>
+            ) : (
+              <span>{totalSavedAssets} persisted asset allocations</span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Saved Portfolios Snapshot */}
+      <div className="card" style={{ marginBottom: '24px' }}>
+        <div className="card-header">
+          <div className="card-title">
+            <FolderOpen size={18} style={{ color: 'var(--accent)' }} />
+            <span>Recent Saved Portfolios</span>
+          </div>
+          <button
+            onClick={() => onNavigate('portfolio-setup')}
+            className="btn btn-outline"
+            style={{ padding: '4px 10px', fontSize: '12px' }}
+          >
+            <Plus size={14} />
+            <span>Manage Portfolios</span>
+          </button>
+        </div>
+
+        {portfoliosLoading ? (
+          <div style={{ fontSize: '13px', color: 'var(--text-muted)', padding: '12px 0' }}>
+            Loading saved portfolios...
+          </div>
+        ) : portfoliosError ? (
+          <div className="alert alert-danger">{portfoliosError}</div>
+        ) : portfolios.length === 0 ? (
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              padding: '14px',
+              backgroundColor: 'var(--bg-input)',
+              borderRadius: 'var(--radius-md)',
+              border: '1px dashed var(--border-medium)',
+              gap: '12px',
+              flexWrap: 'wrap',
+            }}
+          >
+            <span style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
+              No saved portfolios found for your account. Create one to persist your asset allocations.
+            </span>
+            <button onClick={() => onNavigate('portfolio-setup')} className="btn btn-primary" style={{ fontSize: '12px' }}>
+              <Plus size={14} />
+              <span>Create Portfolio</span>
+            </button>
+          </div>
+        ) : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
+            {portfolios.slice(0, 4).map((p) => (
+              <div
+                key={p.id}
+                style={{
+                  padding: '12px',
+                  borderRadius: 'var(--radius-md)',
+                  border: '1px solid var(--border-subtle)',
+                  backgroundColor: 'var(--bg-elevated)',
+                }}
+              >
+                <div style={{ fontWeight: 600, fontSize: '14px', color: 'var(--text-primary)', marginBottom: '4px' }}>
+                  {p.name}
+                </div>
+                <div className="font-mono" style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                  {p.asset_count} assets • {(p.total_weight * 100).toFixed(1)}% allocated
+                </div>
+                <div style={{ fontSize: '11px', color: 'var(--text-dim)', marginTop: '4px' }}>
+                  Updated {new Date(p.updated_at).toLocaleDateString()}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Guided Research Workflows */}

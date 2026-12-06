@@ -10,6 +10,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from uuid import uuid4
 
 import bcrypt
 import jwt
@@ -147,6 +148,7 @@ def create_access_token(
         "iss": TOKEN_ISSUER,
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
+        "jti": str(uuid4()),
     }
     if claims:
         payload.update(claims)

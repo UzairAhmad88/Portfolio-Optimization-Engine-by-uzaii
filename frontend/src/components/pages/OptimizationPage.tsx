@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Target,
   XCircle,
@@ -6,6 +6,7 @@ import {
   Info,
   Cpu,
   BarChart2,
+  Trash2,
 } from 'lucide-react';
 import { apiClient } from '../../api/client';
 import { useDataset } from '../../context/DatasetContext';
@@ -13,6 +14,7 @@ import type {
   OptimizationObjective,
   OptimizationRequest,
   OptimizationResponse,
+  OptimizationRunResponse,
   PortfolioDefinition,
 } from '../../types/api';
 
@@ -36,6 +38,27 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
   const [isSolving, setIsSolving] = useState<boolean>(false);
   const [optimizationResult, setOptimizationResult] = useState<OptimizationResponse | null>(null);
   const [solverError, setSolverError] = useState<string | null>(null);
+  const [savedRuns, setSavedRuns] = useState<OptimizationRunResponse[]>([]);
+  const [isLoadingRuns, setIsLoadingRuns] = useState<boolean>(false);
+  const [runsError, setRunsError] = useState<string | null>(null);
+
+  const loadOptimizationRuns = async () => {
+    if (typeof apiClient.listOptimizationRuns !== 'function') return;
+    setIsLoadingRuns(true);
+    setRunsError(null);
+    try {
+      const runs = await apiClient.listOptimizationRuns(25, 0);
+      setSavedRuns(runs);
+    } catch (err: any) {
+      setRunsError(err?.message || 'Unable to load persisted optimization runs.');
+    } finally {
+      setIsLoadingRuns(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadOptimizationRuns();
+  }, []);
 
   const handleRunOptimization = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -81,6 +104,9 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
     try {
       const result = await apiClient.optimizePortfolio(request);
       setOptimizationResult(result);
+      if (typeof apiClient.createOptimizationRun === 'function') {
+        void apiClient.createOptimizationRun(request).then(() => loadOptimizationRuns()).catch(() => {});
+      }
       if (onAnalysisComplete) {
         onAnalysisComplete(result);
       }
@@ -373,6 +399,88 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
           </div>
         </div>
       )}
+
+      {/* Persisted Optimization Research History */}
+      <div className="card" style={{ marginTop: '24px' }}>
+        <div className="card-header">
+          <div className="card-title">
+            <BarChart2 size={18} style={{ color: 'var(--accent)' }} />
+            <span>Persisted Optimization Run History ({savedRuns.length})</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadOptimizationRuns()}
+            disabled={isLoadingRuns}
+            className="btn btn-outline"
+            style={{ fontSize: '12px', padding: '4px 10px' }}
+          >
+            <RefreshCw size={13} className={isLoadingRuns ? 'spin' : ''} />
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        {runsError ? (
+          <div className="alert alert-error" style={{ fontSize: '12px' }}>{runsError}</div>
+        ) : isLoadingRuns ? (
+          <div style={{ padding: '16px', fontSize: '13px', color: 'var(--text-muted)' }}>Loading optimization history...</div>
+        ) : savedRuns.length === 0 ? (
+          <div style={{ padding: '16px', fontSize: '13px', color: 'var(--text-dim)' }}>
+            No persisted optimization runs yet. Execute an optimization above to save a reproducible record.
+          </div>
+        ) : (
+          <div className="table-container" style={{ maxHeight: '260px' }}>
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Objective</th>
+                  <th>Method</th>
+                  <th>Status</th>
+                  <th className="num-cell">Exp. Return</th>
+                  <th className="num-cell">Sharpe</th>
+                  <th>Executed At</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {savedRuns.map((run) => (
+                  <tr key={run.id}>
+                    <td style={{ fontWeight: 600 }}>{run.optimization_objective}</td>
+                    <td className="font-mono" style={{ fontSize: '12px' }}>{run.optimization_method}</td>
+                    <td>
+                      <span className={`badge ${run.status === 'completed' ? 'badge-success' : 'badge-danger'}`}>
+                        {run.status} ({run.solver_status})
+                      </span>
+                    </td>
+                    <td className="num-cell font-mono">
+                      {run.expected_return != null ? `${(run.expected_return * 100).toFixed(2)}%` : '—'}
+                    </td>
+                    <td className="num-cell font-mono">
+                      {run.sharpe_ratio != null ? run.sharpe_ratio.toFixed(2) : '—'}
+                    </td>
+                    <td className="font-mono" style={{ fontSize: '11px' }}>
+                      {new Date(run.executed_at).toLocaleString()}
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiClient.deleteOptimizationRun(run.id);
+                          await loadOptimizationRuns();
+                        }}
+                        className="btn btn-outline"
+                        style={{ padding: '3px 8px', fontSize: '11px', color: 'var(--danger)' }}
+                        title="Delete optimization run"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

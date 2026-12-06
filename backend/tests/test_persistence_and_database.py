@@ -258,7 +258,7 @@ def test_alembic_fresh_database_migration_to_head():
             text=True,
         )
         assert res_cur.returncode == 0
-        assert "e5f6a7b8c9d0" in res_cur.stdout or "head" in res_cur.stdout
+        assert "a7b8c9d0e1f2" in res_cur.stdout or "head" in res_cur.stdout
 
         # Verify all essential tables are created
         engine = create_engine(f"sqlite:///{test_db}")
@@ -278,6 +278,8 @@ def test_alembic_fresh_database_migration_to_head():
             "research_experiment_runs",
             "corporate_actions",
             "dataset_snapshots",
+            "portfolios",
+            "portfolio_allocations",
         }
         missing = required_tables - tables
         assert not missing, f"Migrated database is missing expected tables: {missing}"

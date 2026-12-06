@@ -28,12 +28,17 @@ import type {
   VineBacktestResponse,
   DatasetAssetsResponse,
   DatasetMetadataResponse,
+  DatasetProvenanceResponse,
+  OptimizationRunResponse,
+  InstitutionalReportRecordResponse,
+  AuditLogResponse,
   DatasetQuery,
   DatasetQueryResponse,
   DatasetSnapshotCreateRequest,
   DatasetSnapshotResponse,
   DatasetSnapshotVerifyResponse,
   ExchangeCalendarSessionInfo,
+  MarketDataProvidersResponse,
   QualityAuditReport,
   DynamicFactorBacktestRequest,
   DynamicFactorBacktestResponse,
@@ -63,7 +68,10 @@ import type {
   PerformanceResponse,
   PortfolioComparisonRequest,
   PortfolioComparisonResponse,
+  PortfolioCreateRequest,
   PortfolioDefinition,
+  PortfolioRecordResponse,
+  PortfolioUpdateRequest,
   PortfolioValidationReport,
   RegisterRequest,
   RiskSimulationListItem,
@@ -242,6 +250,16 @@ export const apiClient = {
     return handleResponse<DatasetMetadataResponse>(res);
   },
 
+  async listMarketDataProviders(): Promise<MarketDataProvidersResponse> {
+    const res = await secureFetch(`${BASE_URL}/market-data/providers`);
+    return handleResponse<MarketDataProvidersResponse>(res);
+  },
+
+  async getDatasetProvenance(datasetId: string): Promise<DatasetProvenanceResponse> {
+    const res = await secureFetch(`${BASE_URL}/market-data/datasets/${encodeURIComponent(datasetId)}/provenance`);
+    return handleResponse<DatasetProvenanceResponse>(res);
+  },
+
   async listDatasets(): Promise<DatasetMetadataResponse[]> {
     const res = await secureFetch(`${BASE_URL}/market-data/datasets`);
     return handleResponse<DatasetMetadataResponse[]>(res);
@@ -350,6 +368,45 @@ export const apiClient = {
   },
 
   // --- Portfolio & Quantitative Analytics APIs ---
+  async listPortfolios(limit: number = 50, offset: number = 0): Promise<PortfolioRecordResponse[]> {
+    const res = await secureFetch(`${BASE_URL}/portfolios?limit=${limit}&offset=${offset}`, {
+      method: 'GET',
+    });
+    return handleResponse<PortfolioRecordResponse[]>(res);
+  },
+
+  async createPortfolio(payload: PortfolioCreateRequest): Promise<PortfolioRecordResponse> {
+    const res = await secureFetch(`${BASE_URL}/portfolios`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return handleResponse<PortfolioRecordResponse>(res);
+  },
+
+  async getPortfolio(portfolioId: string): Promise<PortfolioRecordResponse> {
+    const res = await secureFetch(`${BASE_URL}/portfolios/${portfolioId}`, {
+      method: 'GET',
+    });
+    return handleResponse<PortfolioRecordResponse>(res);
+  },
+
+  async updatePortfolio(portfolioId: string, payload: PortfolioUpdateRequest): Promise<PortfolioRecordResponse> {
+    const res = await secureFetch(`${BASE_URL}/portfolios/${portfolioId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return handleResponse<PortfolioRecordResponse>(res);
+  },
+
+  async deletePortfolio(portfolioId: string): Promise<{ status: string; id: string }> {
+    const res = await secureFetch(`${BASE_URL}/portfolios/${portfolioId}`, {
+      method: 'DELETE',
+    });
+    return handleResponse<{ status: string; id: string }>(res);
+  },
+
   async validatePortfolio(portfolio: PortfolioDefinition): Promise<PortfolioValidationReport> {
     const res = await secureFetch(`${BASE_URL}/portfolios/validate`, {
       method: 'POST',
@@ -1105,5 +1162,77 @@ export const apiClient = {
       method: 'GET',
     });
     return handleBlobResponse(res);
+  },
+
+  async createOptimizationRun(
+    optimizationRequest: OptimizationRequest,
+    portfolioId?: string | null
+  ): Promise<OptimizationRunResponse> {
+    const res = await secureFetch(`${BASE_URL}/optimization-runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        optimization_request: optimizationRequest,
+        portfolio_id: portfolioId ?? null,
+      }),
+    });
+    return handleResponse<OptimizationRunResponse>(res);
+  },
+
+  async listOptimizationRuns(limit: number = 50, offset: number = 0): Promise<OptimizationRunResponse[]> {
+    const res = await secureFetch(`${BASE_URL}/optimization-runs?limit=${limit}&offset=${offset}`, {
+      method: 'GET',
+    });
+    return handleResponse<OptimizationRunResponse[]>(res);
+  },
+
+  async deleteOptimizationRun(runId: string): Promise<{ status: string; id: string }> {
+    const res = await secureFetch(`${BASE_URL}/optimization-runs/${encodeURIComponent(runId)}`, {
+      method: 'DELETE',
+    });
+    return handleResponse<{ status: string; id: string }>(res);
+  },
+
+  async createReportRecord(payload: {
+    backtest_id: string;
+    report_type: 'fact_sheet' | 'tear_sheet' | 'unified';
+    report_title?: string;
+    benchmark_asset?: string | null;
+    experiment_id?: string | null;
+  }): Promise<InstitutionalReportRecordResponse> {
+    const res = await secureFetch(`${BASE_URL}/reports/records`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return handleResponse<InstitutionalReportRecordResponse>(res);
+  },
+
+  async listReportRecords(limit: number = 50, offset: number = 0): Promise<InstitutionalReportRecordResponse[]> {
+    const res = await secureFetch(`${BASE_URL}/reports/records?limit=${limit}&offset=${offset}`, {
+      method: 'GET',
+    });
+    return handleResponse<InstitutionalReportRecordResponse[]>(res);
+  },
+
+  async downloadReportRecord(reportId: string): Promise<Blob> {
+    const res = await secureFetch(`${BASE_URL}/reports/records/${encodeURIComponent(reportId)}/download`, {
+      method: 'GET',
+    });
+    return handleBlobResponse(res);
+  },
+
+  async deleteReportRecord(reportId: string): Promise<{ status: string; id: string }> {
+    const res = await secureFetch(`${BASE_URL}/reports/records/${encodeURIComponent(reportId)}`, {
+      method: 'DELETE',
+    });
+    return handleResponse<{ status: string; id: string }>(res);
+  },
+
+  async listAuditLogs(limit: number = 50, offset: number = 0): Promise<AuditLogResponse[]> {
+    const res = await secureFetch(`${BASE_URL}/audit-logs?limit=${limit}&offset=${offset}`, {
+      method: 'GET',
+    });
+    return handleResponse<AuditLogResponse[]>(res);
   },
 };

@@ -27,6 +27,109 @@ export interface ValidationReportResponse {
   valid_data?: Record<string, any>[] | null;
 }
 
+export interface MarketDataProviderInfo {
+  provider_id: string;
+  provider_name: string;
+  is_live: boolean;
+  configured: boolean;
+  licensing_mode: string;
+  coverage_markets: string[];
+  supports_raw_ohlcv: boolean;
+  supports_provider_adj_close: boolean;
+  supports_splits: boolean;
+  supports_dividends: boolean;
+  supports_announcement_timestamps: boolean;
+  notes: string;
+}
+
+export interface MarketDataProvidersResponse {
+  live_provider_configured: boolean;
+  message: string;
+  providers: MarketDataProviderInfo[];
+}
+
+export interface OptimizationRunResponse {
+  id: string;
+  user_id: string;
+  portfolio_id?: string | null;
+  dataset_id?: string | null;
+  dataset_hash?: string | null;
+  optimization_method: string;
+  optimization_objective: string;
+  risk_free_rate: number;
+  weights?: Record<string, number> | null;
+  expected_return?: number | null;
+  expected_volatility?: number | null;
+  sharpe_ratio?: number | null;
+  solver_status: string;
+  solver_warnings: string[];
+  status: string;
+  error_message?: string | null;
+  engine_version: string;
+  reproducibility: Record<string, any>;
+  executed_at: string;
+  created_at: string;
+}
+
+export interface InstitutionalReportRecordResponse {
+  id: string;
+  user_id: string;
+  backtest_id?: string | null;
+  optimization_run_id?: string | null;
+  experiment_id?: string | null;
+  report_type: string;
+  report_title: string;
+  status: string;
+  report_version: string;
+  dataset_hash?: string | null;
+  artifact_sha256?: string | null;
+  artifact_size_bytes?: number | null;
+  error_message?: string | null;
+  metadata: Record<string, any>;
+  generated_at: string;
+  created_at: string;
+}
+
+export interface AuditLogResponse {
+  id: string;
+  user_id?: string | null;
+  event_type: string;
+  action: string;
+  resource_type?: string | null;
+  resource_id?: string | null;
+  outcome: string;
+  correlation_id?: string | null;
+  source_ip?: string | null;
+  metadata: Record<string, any>;
+  created_at: string;
+}
+
+export interface DatasetProvenanceResponse {
+  dataset_id: string;
+  provider_name: string;
+  provider_version: string | null;
+  is_live_provider: boolean;
+  source_identifier: string;
+  retrieved_at: string;
+  requested_start?: string | null;
+  requested_end?: string | null;
+  actual_start?: string | null;
+  actual_end?: string | null;
+  symbols: string[];
+  exchanges: string[];
+  currencies: string[];
+  interval: string;
+  price_adjustment_policy: string;
+  corporate_action_policy: string;
+  point_in_time_status: string;
+  calendar_version: string;
+  timezone: string;
+  dataset_hash: string;
+  transformation_version: string;
+  snapshot_count: number;
+  survivorship_note: string;
+}
+
 export interface DatasetMetadataResponse {
   dataset_id: string;
   filename: string;
@@ -196,6 +299,44 @@ export interface PortfolioDefinition {
   end_date?: string | null;
   base_currency?: string | null;
   version?: string;
+}
+
+export interface PortfolioAllocationInput {
+  symbol: string;
+  weight: string | number;
+}
+
+export interface PortfolioCreateRequest {
+  name: string;
+  description?: string | null;
+  dataset_id?: string | null;
+  constraints?: InvestmentConstraintsModel | null;
+  allocations: PortfolioAllocationInput[];
+}
+
+export type PortfolioUpdateRequest = PortfolioCreateRequest;
+
+export interface PortfolioAllocationResponse {
+  id: string;
+  symbol: string;
+  weight: number;
+  weight_decimal: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PortfolioRecordResponse {
+  id: string;
+  user_id: string;
+  dataset_id?: string | null;
+  name: string;
+  description?: string | null;
+  constraints?: InvestmentConstraintsModel | null;
+  allocations: PortfolioAllocationResponse[];
+  asset_count: number;
+  total_weight: number;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface PortfolioValidationReport {

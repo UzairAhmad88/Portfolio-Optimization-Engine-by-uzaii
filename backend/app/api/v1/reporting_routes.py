@@ -316,3 +316,87 @@ async def export_unified_institutional_report_pdf(
     pdf_bytes = await run_in_threadpool(_generate)
     filename = _sanitize_filename("institutional_dossier", "complete", backtest_id)
     return _build_pdf_response(pdf_bytes, filename)
+
+
+# =========================================================================
+# PHASE 6: DURABLE INSTITUTIONAL REPORT PERSISTENCE & ARTIFACT DOWNLOAD
+# =========================================================================
+
+from app.reports.report_service import (
+    InstitutionalReportCreateRequest,
+    InstitutionalReportRecordResponse,
+    create_persisted_report,
+    delete_persisted_report,
+    download_persisted_report,
+    get_persisted_report,
+    list_persisted_reports,
+)
+
+
+@router.post(
+    "/records",
+    response_model=InstitutionalReportRecordResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Generate and Persist Institutional Report",
+)
+def create_report_record_route(
+    request: InstitutionalReportCreateRequest,
+    current_user: Annotated[UserModel, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> InstitutionalReportRecordResponse:
+    return create_persisted_report(db, current_user, request)
+
+
+@router.get(
+    "/records",
+    response_model=list[InstitutionalReportRecordResponse],
+    summary="List Persisted Institutional Reports",
+)
+def list_report_records_route(
+    current_user: Annotated[UserModel, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> list[InstitutionalReportRecordResponse]:
+    return list_persisted_reports(db, current_user, limit=limit, offset=offset)
+
+
+@router.get(
+    "/records/{report_id}",
+    response_model=InstitutionalReportRecordResponse,
+    summary="Get Persisted Institutional Report Metadata",
+)
+def get_report_record_route(
+    report_id: str,
+    current_user: Annotated[UserModel, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> InstitutionalReportRecordResponse:
+    return get_persisted_report(db, current_user, report_id)
+
+
+@router.get(
+    "/records/{report_id}/download",
+    status_code=status.HTTP_200_OK,
+    summary="Download Persisted Institutional Report PDF",
+    response_class=Response,
+    responses={200: {"content": {"application/pdf": {}}}},
+)
+def download_report_record_route(
+    report_id: str,
+    current_user: Annotated[UserModel, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> Response:
+    pdf_bytes, safe_filename = download_persisted_report(db, current_user, report_id)
+    return _build_pdf_response(pdf_bytes, safe_filename)
+
+
+@router.delete(
+    "/records/{report_id}",
+    summary="Delete Persisted Institutional Report and Artifact",
+)
+def delete_report_record_route(
+    report_id: str,
+    current_user: Annotated[UserModel, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict[str, str]:
+    return delete_persisted_report(db, current_user, report_id)

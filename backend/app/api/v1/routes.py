@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.api.v1.auth_routes import router as auth_router
+from app.api.v1.optimization_routes import router as optimization_router
 from app.api.v1.backtesting_routes import router as backtesting_router
 from app.api.v1.black_litterman_routes import router as black_litterman_router
 from app.api.v1.factor_routes import router as factor_router
@@ -18,6 +19,7 @@ from app.api.v1.attribution_routes import router as attribution_router
 from app.api.v1.copula_routes import router as copula_router
 from app.api.v1.multi_asset_routes import router as multi_asset_router
 from app.api.v1.performance_routes import router as performance_router
+from app.api.v1.portfolio_routes import router as portfolio_router
 from app.api.v1.research_routes import router as research_router
 from app.api.v1.risk_parity_routes import router as risk_parity_router
 from app.api.v1.robust_routes import router as robust_router
@@ -60,6 +62,7 @@ from app.market_data.service import (
     audit_dataset_quality_service,
     get_calendar_sessions_service,
     get_dataset_metadata,
+    get_dataset_provenance,
     list_all_datasets,
     query_corporate_actions_service,
     query_dataset,
@@ -90,6 +93,9 @@ router = APIRouter()
 
 # Mount authentication and identity management routes
 router.include_router(auth_router)
+
+# Mount persistent optimization-run history & security audit routes
+router.include_router(optimization_router)
 
 # Mount backtesting and simulation routes
 router.include_router(backtesting_router)
@@ -136,6 +142,9 @@ router.include_router(copula_router)
 # Mount Institutional Reporting, Strategy Fact Sheets, and Tear Sheets routes
 router.include_router(reporting_router)
 
+# Mount Persistent Portfolio & Allocation CRUD routes
+router.include_router(portfolio_router)
+
 
 @router.get(
     "/health",
@@ -153,6 +162,46 @@ def health() -> dict:
     except Exception:
         db_status = "unreachable"
     return {"status": "ok", "stage": "copula_tail_risk", "database": db_status}
+
+
+@router.get(
+    "/market-data/providers",
+    summary="List Market-Data Providers",
+    description="Lists registered market-data provider adapters, declared capabilities, and live-feed configuration status.",
+)
+def list_market_data_providers_route(
+    current_user: Annotated[UserModel, Depends(get_current_active_user)],
+) -> dict:
+    from app.market_data.adapters import provider_registry
+
+    providers = provider_registry.list_capabilities()
+    live_configured = any(p["is_live"] and p["configured"] for p in providers)
+    return {
+        "live_provider_configured": live_configured,
+        "message": (
+            "Live external market-data provider active."
+            if live_configured
+            else "CSV upload is active. No live external market-data provider is configured."
+        ),
+        "providers": providers,
+    }
+
+
+@router.get(
+    "/market-data/datasets/{dataset_id}/provenance",
+    summary="Get Dataset Provenance",
+    description="Returns structured source attribution, retrieval timestamp, adjustment policy, and cryptographic hash provenance.",
+)
+def dataset_provenance_route(
+    dataset_id: str,
+    current_user: Annotated[UserModel, Depends(get_current_active_user)],
+    session: Annotated[Session, Depends(get_db)],
+) -> dict:
+    check_dataset_access(session, dataset_id, current_user)
+    try:
+        return get_dataset_provenance(dataset_id)
+    except DatasetNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get(

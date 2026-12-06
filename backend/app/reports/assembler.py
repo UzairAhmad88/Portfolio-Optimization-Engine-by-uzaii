@@ -500,6 +500,26 @@ class ReportAssemblerService:
                     )
                 )
 
+        # Surface walk-forward optimizer fallback or solver warnings so reports cannot hide degraded runs
+        rebalance_events = backtest.get_rebalance_events()
+        fallback_events = [
+            ev for ev in rebalance_events
+            if ev.get("solver_status") in ("fallback_min_variance", "fallback_equal_weight", "failed")
+            or ev.get("solver_warnings")
+        ]
+        if fallback_events:
+            warnings.append(
+                ReportWarning(
+                    code="WARN_OPTIMIZER_FALLBACK",
+                    severity="warning",
+                    message=(
+                        f"Walk-forward optimization encountered solver fallback or warnings across "
+                        f"{len(fallback_events)} rebalance event(s); review strategy assumptions."
+                    ),
+                    provenance_ref=backtest.id,
+                )
+            )
+
         # Linked experiment run discovery
         source_exp_id = None
         source_run_id = None

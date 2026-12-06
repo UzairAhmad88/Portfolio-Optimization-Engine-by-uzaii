@@ -14,11 +14,17 @@ Independent of web frameworks or external I/O.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
 from app.backtesting.costs import (
+    SlippageAndImpactConfig,
+    TransactionCostConfig,
+    assess_order_liquidity,
+    calculate_detailed_slippage_and_impact,
+    calculate_detailed_transaction_costs,
     calculate_slippage_cost,
     calculate_traded_notional,
     calculate_transaction_cost,
@@ -76,55 +82,89 @@ def _is_rebalance_due(
     return False
 
 
+@dataclass(frozen=True)
+class WalkForwardSolveResult:
+    """Structured result from walk-forward optimization including solver status and warnings."""
+
+    weights: dict[str, float]
+    solver_status: str
+    solver_warnings: list[str] = field(default_factory=list)
+
+
 def _solve_walk_forward_weights(
     train_prices: pd.DataFrame,
     assets: list[str],
     objective: OptimizationObjective,
     risk_free_rate: float,
     periods_per_year: int,
-) -> dict[str, float]:
+) -> WalkForwardSolveResult:
     """
     Optimizes portfolio weights strictly using in-sample training window prices.
-    Enforces that zero future observations leak into the estimation.
+    Enforces that zero future observations leak into the estimation and never
+    silently hides optimizer failures.
     """
     n_assets = len(assets)
-    equal_w = {a: 1.0 / n_assets for a in assets}
-
-    if len(train_prices) < 5 or n_assets < 2:
-        return equal_w
-
-    try:
-        ret_df = simple_returns(train_prices).dropna(how="any").astype(float)
-        if len(ret_df) < 5:
-            return equal_w
-
-        exp_rets = ret_df.mean() * periods_per_year
-        cov_df = covariance_matrix(ret_df, method="ledoit_wolf", annualized=True, periods_per_year=periods_per_year)
-
-        constraints = InvestmentConstraints(
-            allow_short=False,
-            default_min_weight=0.0,
-            default_max_weight=1.0,
+    if n_assets == 0:
+        raise OptimizationError("Walk-forward optimization requires at least 1 asset.")
+    if n_assets == 1:
+        return WalkForwardSolveResult(
+            weights={assets[0]: 1.0},
+            solver_status="single_asset",
+            solver_warnings=[],
         )
 
-        if objective == "max_sharpe":
-            try:
-                opt_res = optimize_maximum_sharpe(
-                    assets=assets,
-                    expected_returns=exp_rets,
-                    cov_matrix=cov_df,
-                    constraints=constraints,
-                    risk_free_rate=risk_free_rate,
-                    annualized=True,
-                    periods_per_year=periods_per_year,
-                )
-                if opt_res.converged and opt_res.is_feasible:
-                    return {a: float(opt_res.weights.get(a, 0.0)) for a in assets}
-            except Exception:
-                pass  # Fall back to min_variance
+    if len(train_prices) < 5:
+        raise OptimizationError(
+            f"Walk-forward optimization requires at least 5 price bars in training window (got {len(train_prices)})."
+        )
 
-        # Minimum variance fallback
-        opt_res = optimize_minimum_variance(
+    ret_df = simple_returns(train_prices).dropna(how="any").astype(float)
+    if len(ret_df) < 5:
+        raise OptimizationError(
+            f"Walk-forward optimization requires at least 5 aligned return observations (got {len(ret_df)})."
+        )
+
+    exp_rets = ret_df.mean() * periods_per_year
+    cov_df = covariance_matrix(
+        ret_df,
+        method="ledoit_wolf",
+        annualized=True,
+        periods_per_year=periods_per_year,
+    )
+
+    constraints = InvestmentConstraints(
+        allow_short=False,
+        default_min_weight=0.0,
+        default_max_weight=1.0,
+    )
+
+    solver_warnings: list[str] = []
+
+    if objective == "max_sharpe":
+        opt_res = optimize_maximum_sharpe(
+            assets=assets,
+            expected_returns=exp_rets,
+            cov_matrix=cov_df,
+            constraints=constraints,
+            risk_free_rate=risk_free_rate,
+            annualized=True,
+            periods_per_year=periods_per_year,
+        )
+        if opt_res.converged and opt_res.is_feasible:
+            return WalkForwardSolveResult(
+                weights={a: float(opt_res.weights.get(a, 0.0)) for a in assets},
+                solver_status=opt_res.solver_status.value,
+                solver_warnings=list(opt_res.warnings),
+            )
+        solver_warnings.append(
+            f"Max-Sharpe solver did not produce a feasible solution "
+            f"(status={opt_res.solver_status.value}: {opt_res.solver_message}); "
+            f"falling back to Minimum-Variance."
+        )
+        solver_warnings.extend(opt_res.warnings)
+
+        # Explicit documented fallback to Minimum-Variance
+        min_var_res = optimize_minimum_variance(
             assets=assets,
             expected_returns=exp_rets,
             cov_matrix=cov_df,
@@ -132,13 +172,38 @@ def _solve_walk_forward_weights(
             annualized=True,
             periods_per_year=periods_per_year,
         )
-        if opt_res.converged and opt_res.is_feasible:
-            return {a: float(opt_res.weights.get(a, 0.0)) for a in assets}
+        if min_var_res.converged and min_var_res.is_feasible:
+            solver_warnings.extend(min_var_res.warnings)
+            return WalkForwardSolveResult(
+                weights={a: float(min_var_res.weights.get(a, 0.0)) for a in assets},
+                solver_status="fallback_min_variance",
+                solver_warnings=solver_warnings,
+            )
+        raise OptimizationError(
+            f"Walk-forward optimization failed for both max_sharpe ({opt_res.solver_message}) "
+            f"and min_variance fallback ({min_var_res.solver_message})."
+        )
 
-    except Exception:
-        pass
+    # Minimum-Variance objective
+    opt_res = optimize_minimum_variance(
+        assets=assets,
+        expected_returns=exp_rets,
+        cov_matrix=cov_df,
+        constraints=constraints,
+        annualized=True,
+        periods_per_year=periods_per_year,
+    )
+    if opt_res.converged and opt_res.is_feasible:
+        return WalkForwardSolveResult(
+            weights={a: float(opt_res.weights.get(a, 0.0)) for a in assets},
+            solver_status=opt_res.solver_status.value,
+            solver_warnings=list(opt_res.warnings),
+        )
 
-    return equal_w
+    raise OptimizationError(
+        f"Walk-forward min_variance optimization failed "
+        f"(status={opt_res.solver_status.value}): {opt_res.solver_message}"
+    )
 
 
 def run_portfolio_simulation(
@@ -154,9 +219,17 @@ def run_portfolio_simulation(
     optimization_objective: OptimizationObjective = "max_sharpe",
     periods_per_year: int = 252,
     risk_free_rate: float = 0.02,
+    cost_config: TransactionCostConfig | None = None,
+    slippage_config: SlippageAndImpactConfig | None = None,
+    volumes: pd.DataFrame | None = None,
+    benchmark_returns: pd.Series | None = None,
 ) -> tuple[BacktestSummaryMetrics, list[EquityPoint], list[RebalanceEvent]]:
     """
     Executes a pure numerical historical backtest simulation.
+
+    Timing convention ('signal_t_minus_1_execute_t_close'):
+    - Walk-forward optimization at date t uses prices strictly prior to t (prices.iloc[:curr_loc]).
+    - Rebalance trades execute at date t close, and returns are earned over [t, t+1].
 
     Returns:
         tuple of (BacktestSummaryMetrics, list[EquityPoint], list[RebalanceEvent]).
@@ -167,6 +240,9 @@ def run_portfolio_simulation(
 
     if n_assets == 0 or len(all_dates) < 2:
         raise ValueError("Prices panel must contain at least 1 asset and 2 trading days.")
+
+    eff_cost_cfg = cost_config or TransactionCostConfig(commission_bps=transaction_cost_bps)
+    eff_slip_cfg = slippage_config or SlippageAndImpactConfig(fixed_slippage_bps=slippage_bps)
 
     # 1. Determine simulation start index
     if strategy_type == "walk_forward_optimization":
@@ -184,15 +260,28 @@ def run_portfolio_simulation(
 
     # 2. Inception Allocation on day 0 of simulation (sim_dates[0])
     date_0 = sim_dates[0]
+    init_solver_status: str | None = None
+    init_solver_warnings: list[str] = []
+    init_train_start: str | None = None
+    init_train_end: str | None = None
+    init_test_start: str | None = None
+    init_test_end: str | None = None
     if strategy_type == "walk_forward_optimization":
         train_slice = prices.iloc[0:start_idx]
-        current_target_w = _solve_walk_forward_weights(
+        init_train_start = str(train_slice.index[0])
+        init_train_end = str(train_slice.index[-1])
+        init_test_start = str(date_0)
+        init_test_end = str(sim_dates[min(n_sim_days - 1, test_window)])
+        solve_res = _solve_walk_forward_weights(
             train_prices=train_slice,
             assets=assets,
             objective=optimization_objective,
             risk_free_rate=risk_free_rate,
             periods_per_year=periods_per_year,
         )
+        current_target_w = solve_res.weights
+        init_solver_status = solve_res.solver_status
+        init_solver_warnings = solve_res.solver_warnings
     elif strategy_type == "equal_weight":
         current_target_w = {a: 1.0 / n_assets for a in assets}
     else:
@@ -204,23 +293,63 @@ def run_portfolio_simulation(
             else:
                 current_target_w[a] = 1.0 / n_assets
 
+    def _dollar_vols_at(dt_str: str) -> dict[str, float | None]:
+        out: dict[str, float | None] = {}
+        for a in assets:
+            vol_val = None
+            if volumes is not None and dt_str in volumes.index and a in volumes.columns:
+                raw_v = volumes.loc[dt_str, a]
+                if pd.notna(raw_v) and float(raw_v) > 0:
+                    vol_val = float(raw_v) * float(prices.loc[dt_str, a])
+            out[a] = vol_val
+        return out
 
-    # Inception transaction costs
+    def _liquidity_warnings_at(dt_str: str, legs: dict[str, float]) -> list[str]:
+        if eff_slip_cfg.max_participation_rate is None:
+            return []
+        warns: list[str] = []
+        for a, notional in legs.items():
+            if notional <= 0.0:
+                continue
+            vol_raw = None
+            if volumes is not None and dt_str in volumes.index and a in volumes.columns:
+                rv = volumes.loc[dt_str, a]
+                if pd.notna(rv):
+                    vol_raw = float(rv)
+            la = assess_order_liquidity(
+                asset=a,
+                order_notional=notional,
+                close_price=float(prices.loc[dt_str, a]),
+                volume=vol_raw,
+                max_participation_rate=eff_slip_cfg.max_participation_rate,
+            )
+            if la.warning:
+                warns.append(la.warning)
+        return warns
+
+    # Inception transaction costs & cash accounting
     v_gross = float(initial_capital)
     v_net = float(initial_capital)
 
-    init_traded_notional = v_net
-    init_trans_cost = calculate_transaction_cost(init_traded_notional, transaction_cost_bps)
-    init_slip_cost = calculate_slippage_cost(init_traded_notional, slippage_bps)
+    init_legs = {a: v_net * max(0.0, current_target_w[a]) for a in assets}
+    init_traded_notional = sum(init_legs.values())
+    init_cost_bd = calculate_detailed_transaction_costs(init_legs, eff_cost_cfg)
+    init_slip_bd = calculate_detailed_slippage_and_impact(init_legs, _dollar_vols_at(date_0), eff_slip_cfg)
+    init_liq_warnings = _liquidity_warnings_at(date_0, init_legs)
+    init_trans_cost = init_cost_bd.total_transaction_cost
+    init_slip_cost = init_slip_bd.total_slippage_cost
     init_total_friction = init_trans_cost + init_slip_cost
 
     v_net -= init_total_friction
+    target_w_sum = sum(current_target_w.values())
+    cash_gross = max(0.0, v_gross * (1.0 - target_w_sum))
+    cash_net = max(0.0, v_net * (1.0 - target_w_sum))
 
     rebalance_events: list[RebalanceEvent] = [
         RebalanceEvent(
             date=date_0,
             reason="Initial Allocation",
-            turnover=1.0,
+            turnover=min(1.0, target_w_sum),
             traded_notional=init_traded_notional,
             transaction_cost=init_trans_cost,
             slippage_cost=init_slip_cost,
@@ -228,12 +357,31 @@ def run_portfolio_simulation(
             portfolio_value_after=v_net,
             pre_weights={a: 0.0 for a in assets},
             post_weights=dict(current_target_w),
+            solver_status=init_solver_status,
+            solver_warnings=init_solver_warnings,
+            cash_before=initial_capital,
+            cash_after=cash_net,
+            commission_cost=init_cost_bd.commission_cost,
+            exchange_fee_cost=init_cost_bd.exchange_fee_cost,
+            tax_cost=init_cost_bd.tax_cost,
+            fixed_fee_cost=init_cost_bd.fixed_fee_cost,
+            market_impact_cost=init_slip_bd.market_impact_cost,
+            training_start_date=init_train_start,
+            training_end_date=init_train_end,
+            test_start_date=init_test_start,
+            test_end_date=init_test_end,
+            liquidity_warnings=init_liq_warnings,
         )
     ]
 
-    total_turnover = 1.0
+    total_turnover = min(1.0, target_w_sum)
     total_trans_costs = init_trans_cost
     total_slip_costs = init_slip_cost
+    total_comm_costs = init_cost_bd.commission_cost
+    total_exch_costs = init_cost_bd.exchange_fee_cost
+    total_tax_costs = init_cost_bd.tax_cost
+    total_fixed_costs = init_cost_bd.fixed_fee_cost
+    total_impact_costs = init_slip_bd.market_impact_cost
     num_rebalances = 1
 
     # Establish initial asset holdings
@@ -276,10 +424,10 @@ def run_portfolio_simulation(
         v_net_prev = v_net
 
         holdings_gross = {a: holdings_gross[a] * (1.0 + asset_rets[a]) for a in assets}
-        v_gross = sum(holdings_gross.values())
+        v_gross = sum(holdings_gross.values()) + cash_gross
 
         holdings_net = {a: holdings_net[a] * (1.0 + asset_rets[a]) for a in assets}
-        v_net_pre = sum(holdings_net.values())
+        v_net_pre = sum(holdings_net.values()) + cash_net
 
         # Drifted weights before rebalance
         if v_net_pre > 0.0:
@@ -301,32 +449,56 @@ def run_portfolio_simulation(
 
         if is_reb:
             # Determine new target weights
+            reb_solver_status: str | None = None
+            reb_solver_warnings: list[str] = []
+            reb_train_start: str | None = None
+            reb_train_end: str | None = None
+            reb_test_start: str | None = None
+            reb_test_end: str | None = None
             if strategy_type == "walk_forward_optimization":
                 # Lookback window ends strictly at d_curr index in prices
                 curr_loc = prices.index.get_loc(d_curr)
                 train_slice = prices.iloc[max(0, curr_loc - training_window) : curr_loc]
-                new_target_w = _solve_walk_forward_weights(
+                reb_train_start = str(train_slice.index[0])
+                reb_train_end = str(train_slice.index[-1])
+                reb_test_start = str(d_curr)
+                reb_test_end = str(sim_dates[min(n_sim_days - 1, step_i + test_window)])
+                solve_res = _solve_walk_forward_weights(
                     train_prices=train_slice,
                     assets=assets,
                     objective=optimization_objective,
                     risk_free_rate=risk_free_rate,
                     periods_per_year=periods_per_year,
                 )
+                new_target_w = solve_res.weights
+                reb_solver_status = solve_res.solver_status
+                reb_solver_warnings = solve_res.solver_warnings
             elif strategy_type == "equal_weight":
                 new_target_w = {a: 1.0 / n_assets for a in assets}
             else:
                 new_target_w = dict(current_target_w)
 
-            # Calculate turnover and friction
+            # Calculate turnover and itemized friction
             reb_turnover = calculate_turnover(drifted_weights, new_target_w)
-            traded_notional = calculate_traded_notional(drifted_weights, new_target_w, v_net_pre)
-            trans_cost = calculate_transaction_cost(traded_notional, transaction_cost_bps)
-            slip_cost = calculate_slippage_cost(traded_notional, slippage_bps)
+            reb_legs = {
+                a: abs(new_target_w.get(a, 0.0) - drifted_weights.get(a, 0.0)) * v_net_pre
+                for a in assets
+            }
+            traded_notional = sum(reb_legs.values())
+            cost_bd = calculate_detailed_transaction_costs(reb_legs, eff_cost_cfg)
+            slip_bd = calculate_detailed_slippage_and_impact(reb_legs, _dollar_vols_at(d_curr), eff_slip_cfg)
+            liq_warns = _liquidity_warnings_at(d_curr, reb_legs)
+            trans_cost = cost_bd.total_transaction_cost
+            slip_cost = slip_bd.total_slippage_cost
             friction = trans_cost + slip_cost
 
             # Only execute if turnover exceeds numerical noise
             if reb_turnover > 1e-5:
+                cash_before_reb = cash_net
                 v_net_post = v_net_pre - friction
+                new_w_sum = sum(new_target_w.values())
+                cash_net = max(0.0, v_net_post * (1.0 - new_w_sum))
+                cash_gross = max(0.0, v_gross * (1.0 - new_w_sum))
                 holdings_net = {a: v_net_post * new_target_w[a] for a in assets}
                 holdings_gross = {a: v_gross * new_target_w[a] for a in assets}
                 current_target_w = new_target_w
@@ -334,6 +506,11 @@ def run_portfolio_simulation(
                 total_turnover += reb_turnover
                 total_trans_costs += trans_cost
                 total_slip_costs += slip_cost
+                total_comm_costs += cost_bd.commission_cost
+                total_exch_costs += cost_bd.exchange_fee_cost
+                total_tax_costs += cost_bd.tax_cost
+                total_fixed_costs += cost_bd.fixed_fee_cost
+                total_impact_costs += slip_bd.market_impact_cost
                 num_rebalances += 1
                 days_since_rebalance = 0
 
@@ -349,6 +526,20 @@ def run_portfolio_simulation(
                         portfolio_value_after=v_net_post,
                         pre_weights=drifted_weights,
                         post_weights=dict(new_target_w),
+                        solver_status=reb_solver_status,
+                        solver_warnings=reb_solver_warnings,
+                        cash_before=cash_before_reb,
+                        cash_after=cash_net,
+                        commission_cost=cost_bd.commission_cost,
+                        exchange_fee_cost=cost_bd.exchange_fee_cost,
+                        tax_cost=cost_bd.tax_cost,
+                        fixed_fee_cost=cost_bd.fixed_fee_cost,
+                        market_impact_cost=slip_bd.market_impact_cost,
+                        training_start_date=reb_train_start,
+                        training_end_date=reb_train_end,
+                        test_start_date=reb_test_start,
+                        test_end_date=reb_test_end,
+                        liquidity_warnings=liq_warns,
                     )
                 )
 
@@ -401,6 +592,12 @@ def run_portfolio_simulation(
         total_transaction_costs=total_trans_costs,
         total_slippage_costs=total_slip_costs,
         number_of_rebalances=num_rebalances,
+        benchmark_returns=benchmark_returns,
+        total_commission_costs=total_comm_costs,
+        total_exchange_fee_costs=total_exch_costs,
+        total_tax_costs=total_tax_costs,
+        total_fixed_fee_costs=total_fixed_costs,
+        total_market_impact_costs=total_impact_costs,
     )
 
     return metrics, equity_curve, rebalance_events

@@ -148,6 +148,29 @@ export const ExecutionPage: React.FC = () => {
           </div>
         </div>
 
+        {/* Persistent Simulated Research Disclosure */}
+        <div
+          role="note"
+          aria-label="Simulated Execution Disclosure"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            padding: '10px 14px',
+            borderRadius: 'var(--radius-md)',
+            backgroundColor: 'rgba(245, 158, 11, 0.1)',
+            border: '1px solid rgba(245, 158, 11, 0.35)',
+            color: 'var(--text-primary)',
+            fontSize: '12px',
+            marginTop: '10px',
+          }}
+        >
+          <ShieldAlert size={16} style={{ color: '#F59E0B', flexShrink: 0 }} />
+          <span>
+            <strong>Simulated Research Only:</strong> This workspace models theoretical execution trajectories and market-impact costs. No brokerage account is connected and no real orders are transmitted.
+          </span>
+        </div>
+
         {/* Tab Navigation */}
         <div style={{ display: 'flex', gap: '8px', borderBottom: '1px solid var(--border-color)', paddingTop: '12px' }}>
           <button

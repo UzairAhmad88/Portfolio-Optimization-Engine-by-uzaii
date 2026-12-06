@@ -195,8 +195,8 @@ jobs:
           echo "Checking Alembic migration head in containerized PostgreSQL..."
           version=$(docker compose exec -T -e PGPASSWORD="${POSTGRES_PWD}" postgres psql -U quant_ci_user -d quant_portfolio_ci_db -t -c "SELECT version_num FROM alembic_version;" | xargs)
           echo "Observed Alembic migration version: '${version}'"
-          if [ "$version" != "e5f6a7b8c9d0" ]; then
-            echo "ERROR: Expected migration head 'e5f6a7b8c9d0', got '${version}'"
+          if [ "$version" != "a7b8c9d0e1f2" ]; then
+            echo "ERROR: Expected migration head 'a7b8c9d0e1f2', got '${version}'"
             exit 1
           fi
 
@@ -328,7 +328,7 @@ jobs:
           # Re-verify migration table persistence
           version=$(docker compose exec -T -e PGPASSWORD="${POSTGRES_PWD}" postgres psql -U quant_ci_user -d quant_portfolio_ci_db -t -c "SELECT version_num FROM alembic_version;" | xargs)
           echo "Alembic migration version after restart: '${version}'"
-          [ "$version" = "e5f6a7b8c9d0" ] || { echo "Persistence check failed"; exit 1; }
+          [ "$version" = "a7b8c9d0e1f2" ] || { echo "Persistence check failed"; exit 1; }
 
           # Re-verify backend reconnection
           backend_check=$(curl -fsS http://127.0.0.1:8000/api/v1/health)

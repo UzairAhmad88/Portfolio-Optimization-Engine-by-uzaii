@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   FileText,
   Download,
@@ -8,9 +8,10 @@ import {
   Plus,
   ArrowLeft,
   CheckCircle,
+  Trash2,
 } from 'lucide-react';
 import { apiClient } from '../../api/client';
-import type { BacktestListItem } from '../../types/api';
+import type { BacktestListItem, InstitutionalReportRecordResponse } from '../../types/api';
 import type { InstitutionalReportResponse } from '../../types/reporting';
 import { InstitutionalReportViewer } from '../reports/InstitutionalReportViewer';
 
@@ -43,14 +44,14 @@ export const ReportsPage: React.FC = () => {
   const [selectedReportType, setSelectedReportType] = useState<'unified_tear_sheet' | 'tear_sheet' | 'fact_sheet'>('unified_tear_sheet');
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [savedReportRecords, setSavedReportRecords] = useState<InstitutionalReportRecordResponse[]>([]);
+  const [recordsError, setRecordsError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  useEffect(() => {
-    loadData();
-  }, []);
-
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     setIsLoading(true);
     setError(null);
+    setRecordsError(null);
     try {
       const runs = await apiClient.listBacktests(50, 0);
       setBacktestRuns(runs);
@@ -69,15 +70,28 @@ export const ReportsPage: React.FC = () => {
         }));
 
       setReports(generatedReports);
-      if (runs.length > 0 && !selectedBacktestId) {
-        setSelectedBacktestId(runs[0].id);
+      if (runs.length > 0) {
+        setSelectedBacktestId((prev) => prev || runs[0].id);
+      }
+
+      if (typeof apiClient.listReportRecords === 'function') {
+        try {
+          const recs = await apiClient.listReportRecords(50, 0);
+          setSavedReportRecords(recs);
+        } catch (recErr: any) {
+          setRecordsError(recErr?.message || 'Unable to load persisted report archive.');
+        }
       }
     } catch (err: any) {
       setError(err.message || 'Failed to load reports and backtest history.');
     } finally {
       setIsLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
 
   const handlePreviewReport = async (report: ReportItem) => {
     setIsPreviewLoading(true);
@@ -145,6 +159,17 @@ export const ReportsPage: React.FC = () => {
       };
 
       setReports((prev) => [newReport, ...prev]);
+      if (typeof apiClient.createReportRecord === 'function') {
+        const mappedType = selectedReportType === 'unified_tear_sheet' ? 'unified' : selectedReportType;
+        void apiClient
+          .createReportRecord({
+            backtest_id: selectedBacktestId,
+            report_type: mappedType,
+            report_title: newReport.name,
+          })
+          .then((saved) => setSavedReportRecords((prev) => [saved, ...prev]))
+          .catch(() => {});
+      }
       setIsGenerateModalOpen(false);
 
       // Automatically open preview for the generated report
@@ -418,6 +443,118 @@ export const ReportsPage: React.FC = () => {
                           )}
                           PDF
                         </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Persisted Institutional Report Archive */}
+      <div className="card" style={{ marginTop: '24px' }}>
+        <div className="card-header">
+          <div className="card-title">
+            <FileText size={18} style={{ color: 'var(--accent)' }} />
+            <span>Persisted Institutional Report Archive ({savedReportRecords.length})</span>
+          </div>
+        </div>
+        {recordsError ? (
+          <div className="alert alert-error" style={{ fontSize: '12px' }}>{recordsError}</div>
+        ) : savedReportRecords.length === 0 ? (
+          <div style={{ padding: '16px', fontSize: '13px', color: 'var(--text-dim)' }}>
+            No persisted PDF report artifacts stored yet. Generate a report above to archive a verifiable PDF artifact.
+          </div>
+        ) : (
+          <div className="table-container">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Title</th>
+                  <th>Type</th>
+                  <th>Status</th>
+                  <th>SHA-256</th>
+                  <th>Created At</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {savedReportRecords.map((rec) => (
+                  <tr key={rec.id}>
+                    <td style={{ fontWeight: 600 }}>{rec.report_title}</td>
+                    <td className="font-mono" style={{ fontSize: '12px' }}>{rec.report_type}</td>
+                    <td>
+                      <span className={`badge ${rec.status === 'completed' ? 'badge-success' : 'badge-danger'}`}>
+                        {rec.status}
+                      </span>
+                      {rec.error_message && (
+                        <div style={{ fontSize: '11px', color: 'var(--danger)', marginTop: '4px' }}>{rec.error_message}</div>
+                      )}
+                    </td>
+                    <td className="font-mono" style={{ fontSize: '11px' }}>
+                      {rec.artifact_sha256 ? `${rec.artifact_sha256.slice(0, 12)}...` : '—'}
+                    </td>
+                    <td className="font-mono" style={{ fontSize: '11px' }}>
+                      {new Date(rec.created_at).toLocaleString()}
+                    </td>
+                    <td>
+                      <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                        {rec.status === 'completed' && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const blob = await apiClient.downloadReportRecord(rec.id);
+                              const url = window.URL.createObjectURL(blob);
+                              const a = document.createElement('a');
+                              a.href = url;
+                              a.download = `${rec.report_type}_${rec.id.slice(0, 8)}.pdf`;
+                              document.body.appendChild(a);
+                              a.click();
+                              window.URL.revokeObjectURL(url);
+                              document.body.removeChild(a);
+                            }}
+                            className="btn btn-secondary"
+                            style={{ padding: '4px 8px', fontSize: '11px' }}
+                          >
+                            <Download size={12} /> Download
+                          </button>
+                        )}
+                        {confirmDeleteId === rec.id ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await apiClient.deleteReportRecord(rec.id);
+                                setConfirmDeleteId(null);
+                                await loadData();
+                              }}
+                              className="btn btn-danger"
+                              style={{ padding: '4px 8px', fontSize: '11px' }}
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="btn btn-outline"
+                              style={{ padding: '4px 8px', fontSize: '11px' }}
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(rec.id)}
+                            className="btn btn-outline"
+                            style={{ padding: '4px 8px', fontSize: '11px', color: 'var(--danger)' }}
+                            title="Delete persisted report"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

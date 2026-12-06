@@ -6,6 +6,7 @@ and investment constraints.
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -477,5 +478,98 @@ class PortfolioComparisonResponse(BaseModel):
     date_coverage: dict[str, Any]
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
+
+
+# =============================================================================
+# Phase 2: Persistent Portfolio & Allocation CRUD Contracts
+# =============================================================================
+
+
+class PortfolioAllocationInput(BaseModel):
+    """Input contract for a single asset allocation within a persistent portfolio."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str = Field(min_length=1, max_length=100, description="Asset ticker or TICKER:MARKET identifier.")
+    weight: Decimal = Field(description="Target portfolio weight (fixed-precision decimal, e.g. 0.25000000).")
+
+    @field_validator("symbol")
+    @classmethod
+    def normalize_symbol(cls, v: str) -> str:
+        cleaned = v.strip().upper()
+        if not cleaned:
+            raise ValueError("Asset symbol cannot be empty or whitespace.")
+        return cleaned
+
+    @field_validator("weight")
+    @classmethod
+    def validate_weight_finite(cls, v: Decimal) -> Decimal:
+        if not v.is_finite():
+            raise ValueError("Allocation weight must be a finite decimal number.")
+        if abs(v) > Decimal("10.0"):
+            raise ValueError(f"Allocation weight ({v}) exceeds supported bounds [-10.0, 10.0].")
+        return v
+
+
+class PortfolioCreateRequest(BaseModel):
+    """Request payload to create a persistent user-owned portfolio."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120, description="Portfolio name.")
+    description: str | None = Field(default=None, max_length=2000, description="Optional portfolio description.")
+    dataset_id: str | None = Field(default=None, description="Optional linked dataset UUID.")
+    constraints: InvestmentConstraintsModel | None = Field(
+        default=None,
+        description="Optional investment constraint policy.",
+    )
+    allocations: list[PortfolioAllocationInput] = Field(
+        default_factory=list,
+        max_length=200,
+        description="List of asset symbol and weight allocations.",
+    )
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Portfolio name cannot be empty or whitespace.")
+        return cleaned
+
+
+class PortfolioUpdateRequest(PortfolioCreateRequest):
+    """Request payload to update an existing persistent portfolio atomically."""
+
+
+class PortfolioAllocationResponse(BaseModel):
+    """Serialized asset allocation record."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    symbol: str
+    weight: float
+    weight_decimal: str
+    created_at: str
+    updated_at: str
+
+
+class PortfolioRecordResponse(BaseModel):
+    """Serialized persistent portfolio record with allocations and metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    user_id: str
+    dataset_id: str | None = None
+    name: str
+    description: str | None = None
+    constraints: InvestmentConstraintsModel | None = None
+    allocations: list[PortfolioAllocationResponse] = Field(default_factory=list)
+    asset_count: int
+    total_weight: float
+    created_at: str
+    updated_at: str
 
 

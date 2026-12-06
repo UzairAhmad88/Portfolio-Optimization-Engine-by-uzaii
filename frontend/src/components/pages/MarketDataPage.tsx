@@ -22,8 +22,10 @@ import { useDataset } from '../../context/DatasetContext';
 import type {
   CorporateActionEvent,
   DatasetMetadataResponse,
+  DatasetProvenanceResponse,
   DatasetQueryResponse,
   DatasetSnapshotResponse,
+  MarketDataProvidersResponse,
   QualityAuditReport,
   ValidationReportResponse,
 } from '../../types/api';
@@ -77,13 +79,63 @@ export const MarketDataPage: React.FC = () => {
   const [verifyingSnapId, setVerifyingSnapId] = useState<string | null>(null);
   const [verifyStatus, setVerifyStatus] = useState<Record<string, { verified: boolean; msg: string }>>({});
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
+  const [providersInfo, setProvidersInfo] = useState<MarketDataProvidersResponse | null>(null);
+  const [isLoadingProviders, setIsLoadingProviders] = useState<boolean>(false);
+  const [providersError, setProvidersError] = useState<string | null>(null);
+  const [provenance, setProvenance] = useState<DatasetProvenanceResponse | null>(null);
+  const [isLoadingProvenance, setIsLoadingProvenance] = useState<boolean>(false);
+  const [provenanceError, setProvenanceError] = useState<string | null>(null);
 
   useEffect(() => {
+    let active = true;
+    setIsLoadingProviders(true);
+    setProvidersError(null);
+    apiClient
+      .listMarketDataProviders()
+      .then((res) => {
+        if (active) setProvidersInfo(res);
+      })
+      .catch((err) => {
+        if (active) setProvidersError(err instanceof Error ? err.message : 'Unable to load provider status.');
+      })
+      .finally(() => {
+        if (active) setIsLoadingProviders(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
     if (currentDataset) {
       handleFetchCorporateActions(currentDataset.dataset_id);
       handleFetchSnapshots(currentDataset.dataset_id);
+      setIsLoadingProvenance(true);
+      setProvenanceError(null);
+      apiClient
+        .getDatasetProvenance(currentDataset.dataset_id)
+        .then((res) => {
+          if (active) setProvenance(res);
+        })
+        .catch((err) => {
+          if (active) {
+            setProvenance(null);
+            setProvenanceError(err instanceof Error ? err.message : 'Unable to load dataset provenance.');
+          }
+        })
+        .finally(() => {
+          if (active) setIsLoadingProvenance(false);
+        });
       setQualityReport(null);
+    } else {
+      setProvenance(null);
+      setProvenanceError(null);
+      setIsLoadingProvenance(false);
     }
+    return () => {
+      active = false;
+    };
   }, [currentDataset?.dataset_id]);
 
   const handleRunAudit = async () => {
@@ -247,6 +299,52 @@ export const MarketDataPage: React.FC = () => {
   return (
     <div className="workspace-container">
       {/* Upload and Ingestion Section */}
+      {/* Provider & Provenance Status Card */}
+      <div className="card" style={{ marginBottom: '24px' }}>
+        <div className="card-header">
+          <div className="card-title">
+            <ShieldCheck size={18} style={{ color: 'var(--accent)' }} />
+            <span>Market-Data Provider & Provenance</span>
+          </div>
+          <span className={`badge ${providersInfo?.live_provider_configured ? 'badge-success' : 'badge-warning'}`}>
+            {isLoadingProviders
+              ? 'Checking Providers...'
+              : providersInfo?.live_provider_configured
+                ? 'Live Feed Active'
+                : 'CSV Only (No Live Feed)'}
+          </span>
+        </div>
+        {providersError ? (
+          <div style={{ fontSize: '13px', color: 'var(--danger)', marginBottom: '8px' }}>
+            Provider status error: {providersError}
+          </div>
+        ) : (
+          <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: provenance || isLoadingProvenance || provenanceError || !currentDataset ? '12px' : 0 }}>
+            {providersInfo?.message || 'CSV upload is active. No live external market-data provider is configured.'}
+          </p>
+        )}
+        {isLoadingProvenance ? (
+          <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Loading dataset provenance...</div>
+        ) : provenanceError ? (
+          <div style={{ fontSize: '12px', color: 'var(--danger)' }}>Provenance unavailable: {provenanceError}</div>
+        ) : !currentDataset ? (
+          <div style={{ fontSize: '12px', color: 'var(--text-dim)' }}>
+            Select or upload a dataset below to inspect its source provenance, adjustment policy, and cryptographic hash.
+          </div>
+        ) : provenance ? (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px', fontSize: '12px' }}>
+            <div><strong>Source:</strong> <span className="font-mono">{provenance.provider_name}{provenance.provider_version ? ` (v${provenance.provider_version})` : ''}</span></div>
+            <div><strong>Available Range:</strong> <span className="font-mono">{provenance.actual_start || '—'} to {provenance.actual_end || '—'}</span></div>
+            <div><strong>Requested Range:</strong> <span className="font-mono">{provenance.requested_start && provenance.requested_end ? `${provenance.requested_start} to ${provenance.requested_end}` : 'N/A (CSV upload)'}</span></div>
+            <div><strong>Timezone:</strong> <span className="font-mono">{provenance.timezone}</span></div>
+            <div><strong>Adjustment Policy:</strong> <span className="font-mono">{provenance.price_adjustment_policy}</span></div>
+            <div><strong>PIT Status:</strong> <span className="font-mono">{provenance.point_in_time_status}</span></div>
+            <div><strong>SHA-256:</strong> <span className="font-mono">{provenance.dataset_hash.slice(0, 12)}...</span></div>
+          </div>
+        ) : null}
+      </div>
+
+      {/* Upload & Validation Card */}
       <div className="card" style={{ marginBottom: '24px' }}>
         <div className="card-header">
           <div className="card-title">

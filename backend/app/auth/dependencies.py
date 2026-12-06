@@ -5,17 +5,19 @@ and dataset access control.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
 import os
 from typing import Callable
 
 import jwt
 from fastapi import Depends, HTTPException, Request, status
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.auth.security import decode_access_token
 from app.auth.service import get_user_by_id
-from app.db.models import DatasetModel, UserModel
+from app.db.models import DatasetModel, RevokedTokenModel, UserModel
 from app.db.session import get_db
 from app.market_data import repository
 
@@ -94,6 +96,23 @@ def get_current_user(
             detail="Invalid authentication token.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    jti = payload.get("jti")
+    if jti:
+        try:
+            revoked = session.scalar(
+                select(RevokedTokenModel).where(RevokedTokenModel.jti == str(jti))
+            )
+            if revoked is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Authentication token has been revoked. Please log in again.",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Revocation lookup error: %s", exc)
 
     user_id = payload.get("sub")
     if not user_id:

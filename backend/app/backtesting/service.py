@@ -13,6 +13,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.backtesting.costs import SlippageAndImpactConfig, TransactionCostConfig
 from app.backtesting.data import prepare_backtest_data
 from app.backtesting.engine import run_portfolio_simulation
 from app.backtesting.models import (
@@ -128,7 +129,30 @@ def execute_backtest(
             else:
                 canonical_weights[aid] = 0.0
 
-    # 2. Run simulation engine
+    # 2. Run simulation engine with itemized cost/slippage & optional benchmark
+    cost_cfg = TransactionCostConfig(
+        commission_bps=request.transaction_cost_bps,
+        exchange_fee_bps=request.exchange_fee_bps,
+        tax_bps=request.tax_bps,
+        fixed_fee_per_trade=request.fixed_fee_per_trade,
+    )
+    slip_cfg = SlippageAndImpactConfig(
+        fixed_slippage_bps=request.slippage_bps,
+        spread_bps=request.spread_bps,
+        impact_coeff_bps=request.impact_coeff_bps,
+        max_participation_rate=request.max_participation_rate,
+    )
+    volumes_df = getattr(clean_prices, "attrs", {}).get("volume_df")
+    benchmark_rets = None
+    if request.benchmark_asset:
+        b_key = request.benchmark_asset.strip().upper()
+        matched_col = next(
+            (c for c in clean_prices.columns if c == b_key or c.split(":")[0] == b_key),
+            None,
+        )
+        if matched_col is not None:
+            benchmark_rets = clean_prices[matched_col].pct_change().dropna()
+
     metrics, equity_curve, rebalance_events = run_portfolio_simulation(
         prices=clean_prices,
         strategy_type=request.strategy_type,
@@ -142,7 +166,22 @@ def execute_backtest(
         optimization_objective=request.optimization_objective,
         periods_per_year=periods_per_year,
         risk_free_rate=request.risk_free_rate,
+        cost_config=cost_cfg,
+        slippage_config=slip_cfg,
+        volumes=volumes_df,
+        benchmark_returns=benchmark_rets,
     )
+
+    # Surface any optimizer or liquidity warnings from rebalance events
+    for ev in rebalance_events:
+        for sw in ev.solver_warnings:
+            msg = f"[{ev.date}] {sw}"
+            if msg not in warnings:
+                warnings.append(msg)
+        for lw in ev.liquidity_warnings:
+            msg = f"[{ev.date}] Liquidity: {lw}"
+            if msg not in warnings:
+                warnings.append(msg)
 
     # 3. Persist run record
     backtest_id = str(uuid4())
@@ -176,6 +215,57 @@ def execute_backtest(
     session.commit()
     session.refresh(run_record)
 
+    dataset_hash: str | None = None
+    if snapshot_provenance and "manifest_sha256" in snapshot_provenance:
+        dataset_hash = snapshot_provenance["manifest_sha256"]
+    else:
+        try:
+            from app.market_data.repository import get_dataset_by_id
+            ds_model = get_dataset_by_id(session, request.dataset_id)
+            if ds_model is not None:
+                dataset_hash = ds_model.content_sha256
+        except Exception:
+            pass
+
+    reproducibility_meta = {
+        "engine_version": "5.0",
+        "dataset_id": request.dataset_id,
+        "dataset_hash": dataset_hash,
+        "snapshot_id": snapshot_used_id,
+        "execution_timing": request.execution_timing,
+        "strategy_type": request.strategy_type,
+        "rebalance_frequency": request.rebalance_frequency,
+        "optimization_objective": request.optimization_objective if request.strategy_type == "walk_forward_optimization" else None,
+        "training_window": request.training_window if request.strategy_type == "walk_forward_optimization" else None,
+        "test_window": request.test_window if request.strategy_type == "walk_forward_optimization" else None,
+        "out_of_sample_classification": (
+            "walk_forward_out_of_sample"
+            if request.strategy_type == "walk_forward_optimization"
+            else "static_historical_simulation"
+        ),
+        "periods_per_year": periods_per_year,
+        "risk_free_rate": request.risk_free_rate,
+        "effective_start_date": metrics.effective_start_date,
+        "effective_end_date": metrics.effective_end_date,
+        "benchmark_asset": request.benchmark_asset,
+        "cost_assumptions": {
+            "commission_bps": request.transaction_cost_bps,
+            "exchange_fee_bps": request.exchange_fee_bps,
+            "tax_bps": request.tax_bps,
+            "fixed_fee_per_trade": request.fixed_fee_per_trade,
+            "fixed_slippage_bps": request.slippage_bps,
+            "spread_bps": request.spread_bps,
+            "impact_coeff_bps": request.impact_coeff_bps,
+            "max_participation_rate": request.max_participation_rate,
+        },
+    }
+
+    disclosures = [
+        "SIMULATED PERFORMANCE: Results are historical simulations, not actual brokerage executions, and do not guarantee future performance.",
+        "SURVIVORSHIP BIAS: User-supplied CSV datasets do not automatically include delisted securities or historical index constituents.",
+        "EXECUTION MODEL LIMITATION: Daily close-to-close execution and parametric slippage/impact approximations are used because intraday order-book and live bid/ask quotes are unavailable.",
+    ]
+
     return BacktestResponse(
         id=backtest_id,
         dataset_id=request.dataset_id,
@@ -195,6 +285,8 @@ def execute_backtest(
         warnings=warnings,
         point_in_time_metadata=getattr(clean_prices, "attrs", {}).get("pit_metadata"),
         snapshot_provenance=snapshot_provenance,
+        reproducibility=reproducibility_meta,
+        disclosures=disclosures,
     )
 
 
@@ -270,6 +362,13 @@ def get_backtest_by_id(
     equity_curve = [EquityPoint(**pt) for pt in equity_curve_raw]
     rebalance_events = [RebalanceEvent(**ev) for ev in rebalance_events_raw]
 
+    stored_warnings: list[str] = []
+    for ev in rebalance_events:
+        for sw in ev.solver_warnings:
+            msg = f"[{ev.date}] {sw}"
+            if msg not in stored_warnings:
+                stored_warnings.append(msg)
+
     return BacktestResponse(
         id=record.id,
         dataset_id=record.dataset_id,
@@ -286,7 +385,7 @@ def get_backtest_by_id(
         metrics=metrics,
         equity_curve=equity_curve,
         rebalance_events=rebalance_events,
-        warnings=[],
+        warnings=stored_warnings,
         point_in_time_metadata=None,
         snapshot_provenance=record.snapshot.get_manifest() if record.snapshot else None,
     )

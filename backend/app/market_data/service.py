@@ -17,6 +17,7 @@ from sqlalchemy import select
 from app.db.models import DatasetModel, PriceBarModel
 from app.db.session import get_db_session
 from app.market_data import repository
+from app.market_data.cache import market_data_cache
 
 REQUIRED_COLUMNS = {"date", "ticker", "market", "close", "currency"}
 OPTIONAL_COLUMNS = {"open", "high", "low", "adjusted_close", "volume"}
@@ -73,6 +74,7 @@ def clear_dataset_registry() -> None:
         _DATASETS.clear()
     with _CACHE_LOCK:
         _CACHE.clear()
+    market_data_cache.clear()
     try:
         with get_db_session() as session:
             repository.clear_all_datasets(session)
@@ -437,6 +439,7 @@ def register_csv_dataset(
                 ds = repository.get_dataset_by_id(session, ev_id)
                 if ds is not None:
                     session.delete(ds)
+        market_data_cache.invalidate_provider("csv_upload")
 
     return metadata
 
@@ -539,33 +542,33 @@ def query_dataset(
 ) -> dict:
     """
     Filters a registered dataset by inclusive date range, optional ticker list, and market identifier.
-    Uses indexed database queries and bounded result caching.
+    Uses indexed database queries and bounded MarketDataCache caching.
     """
     norm_tickers = sorted([t.strip().upper() for t in tickers]) if tickers else None
     norm_market = market.strip().upper() if market else None
+    symbol_key = ",".join(norm_tickers) if norm_tickers else "__ALL__"
+    market_key = norm_market or "__ALL__"
 
     with _DATASETS_LOCK:
         if dataset_id in _DATASETS:
             _DATASETS.move_to_end(dataset_id)
 
-    cache_key = (
-        "query:"
-        + sha256(
-            json.dumps(
-                {
-                    "dataset_id": dataset_id,
-                    "start_date": start_date.isoformat(),
-                    "end_date": end_date.isoformat(),
-                    "tickers": norm_tickers,
-                    "market": norm_market,
-                },
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
+    lookup = market_data_cache.get(
+        provider_id="csv_upload",
+        symbol=symbol_key,
+        market=market_key,
+        start_date=start_date,
+        end_date=end_date,
+        interval="1d",
+        price_adjustment_policy="raw",
+        dataset_id=dataset_id,
     )
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        return cached
+    if lookup.hit and lookup.value is not None:
+        cached = lookup.value
+        return {
+            **cached,
+            "data": [dict(r) for r in cached["data"]],
+        }
 
     with get_db_session() as session:
         # Check if dataset exists
@@ -623,7 +626,17 @@ def query_dataset(
         "row_count": len(filtered),
         "data": filtered,
     }
-    _cache_set(cache_key, result)
+    market_data_cache.set(
+        provider_id="csv_upload",
+        symbol=symbol_key,
+        market=market_key,
+        start_date=start_date,
+        end_date=end_date,
+        value=result,
+        interval="1d",
+        price_adjustment_policy="raw",
+        dataset_id=dataset_id,
+    )
     return {
         **result,
         "data": [dict(r) for r in filtered],
@@ -726,6 +739,9 @@ def add_corporate_actions_service(
             }
             for m in models
         ]
+    for a in prepared:
+        if a.get("ticker"):
+            market_data_cache.invalidate_symbol(str(a["ticker"]), a.get("market"))
     return res
 
 
@@ -801,3 +817,182 @@ def get_calendar_sessions_service(
         "sessions": [s.isoformat() for s in sessions],
         "holidays": holidays,
     }
+
+
+def get_dataset_provenance(dataset_id: str) -> dict[str, Any]:
+    """
+    Constructs comprehensive data provenance and lineage metadata for a registered dataset.
+    """
+    from app.market_data.adjustments import ADJUSTMENT_POLICY_VERSION
+    from app.market_data.adapters import provider_registry
+
+    with get_db_session() as session:
+        ds = repository.get_dataset_by_id(session, dataset_id)
+        if ds is None:
+            raise DatasetNotFoundError(f"Dataset '{dataset_id}' not found.")
+
+        assets = ds.assets
+        exchanges = sorted({a.market for a in assets if a.market})
+        currencies = sorted({a.currency for a in assets if a.currency})
+        symbols = sorted({a.ticker for a in assets if a.ticker})
+        actual_start = min((a.start_date for a in assets), default=None)
+        actual_end = max((a.end_date for a in assets), default=None)
+        ca_count = len(ds.corporate_actions)
+        snap_count = len(ds.snapshots)
+
+        provider_name = ds.source_type or "csv_upload"
+        provider_version: str | None = None
+        is_live = False
+        try:
+            adapter = provider_registry.get(provider_name)
+            is_live = adapter.capabilities.is_live
+            provider_version = getattr(adapter, "provider_version", None)
+        except Exception:
+            pass
+
+        from app.market_data.calendars import get_calendar
+        market_timezones = sorted({get_calendar(ex).tz_name for ex in exchanges}) if exchanges else []
+
+        return {
+            "dataset_id": ds.id,
+            "provider_name": provider_name,
+            "provider_version": provider_version,
+            "is_live_provider": is_live,
+            "source_identifier": ds.filename,
+            "retrieved_at": ds.created_at.isoformat(),
+            "requested_start": None,
+            "requested_end": None,
+            "actual_start": actual_start.isoformat() if actual_start else None,
+            "actual_end": actual_end.isoformat() if actual_end else None,
+            "symbols": symbols,
+            "exchanges": exchanges,
+            "currencies": currencies,
+            "interval": "1d",
+            "price_adjustment_policy": ds.adjustment_policy_version or ADJUSTMENT_POLICY_VERSION,
+            "corporate_action_policy": (
+                f"{ca_count} corporate action(s) registered"
+                if ca_count > 0
+                else "No corporate actions registered; raw/provider-supplied close used"
+            ),
+            "point_in_time_status": ds.point_in_time_status,
+            "calendar_version": ds.calendar_version or "2026.1",
+            "timezone": market_timezones[0] if len(market_timezones) == 1 else ("UTC" if not market_timezones else ", ".join(market_timezones)),
+            "dataset_hash": ds.content_sha256,
+            "transformation_version": "1.0",
+            "snapshot_count": snap_count,
+            "survivorship_note": (
+                "User-supplied CSV datasets do not automatically include delisted securities; "
+                "verify universe completeness to avoid survivorship bias."
+            ),
+        }
+
+
+def fetch_provider_bars(
+    provider_id: str,
+    request: Any,
+    *,
+    use_cache: bool = True,
+    allow_stale: bool = False,
+    max_retries: int = 3,
+    base_delay_seconds: float = 0.02,
+    max_delay_seconds: float = 0.5,
+    jitter: bool = True,
+    jitter_fn: Any = None,
+    sleep_fn: Any = None,
+) -> dict[str, Any]:
+    """
+    Service-layer provider fetch integrating MarketDataCache, ProviderRegistry,
+    execute_with_retry(), and audit_market_data_quality().
+    Never silently substitutes a fallback provider and never misrepresents cached responses as fresh fetches.
+    """
+    import random as _random
+    import time as _time
+    from app.market_data.adapters import execute_with_retry, provider_registry
+    from app.market_data.quality import audit_market_data_quality
+
+    sym = request.normalized_symbol()
+    mkt = request.normalized_market()
+
+    if use_cache:
+        lookup = market_data_cache.get(
+            provider_id=provider_id,
+            symbol=sym,
+            market=mkt,
+            start_date=request.start_date,
+            end_date=request.end_date,
+            interval=request.interval,
+            price_adjustment_policy=request.price_adjustment_policy,
+            allow_stale=allow_stale,
+        )
+        if lookup.hit and lookup.value is not None:
+            cached_payload = dict(lookup.value)
+            cached_payload["from_cache"] = True
+            cached_payload["cache_hit"] = True
+            cached_payload["cache_stale"] = lookup.stale
+            cached_payload["cache_key"] = lookup.key
+            cached_payload["cache_age_seconds"] = lookup.age_seconds
+            return cached_payload
+
+    adapter = provider_registry.get(provider_id)
+    fetch_result = execute_with_retry(
+        lambda: adapter.fetch_normalized(request),
+        max_retries=max_retries,
+        base_delay_seconds=base_delay_seconds,
+        max_delay_seconds=max_delay_seconds,
+        jitter=jitter,
+        jitter_fn=jitter_fn if jitter_fn is not None else _random.random,
+        sleep_fn=sleep_fn if sleep_fn is not None else _time.sleep,
+    )
+
+    bar_dicts = [
+        {
+            "date": b.date,
+            "ticker": b.ticker,
+            "market": b.market,
+            "currency": b.currency,
+            "open": b.open,
+            "high": b.high,
+            "low": b.low,
+            "close": b.close,
+            "adj_close": b.adj_close,
+            "volume": b.volume,
+        }
+        for b in fetch_result.bars
+    ]
+    dq_report = audit_market_data_quality(bar_dicts).to_dict()
+
+    payload = {
+        "provider_id": fetch_result.provider_id,
+        "provider_version": fetch_result.provider_version,
+        "retrieved_at": fetch_result.retrieved_at,
+        "requested_start": fetch_result.requested_start,
+        "requested_end": fetch_result.requested_end,
+        "actual_start": fetch_result.actual_start,
+        "actual_end": fetch_result.actual_end,
+        "interval": fetch_result.interval,
+        "price_adjustment_policy": fetch_result.price_adjustment_policy,
+        "timezone": fetch_result.timezone,
+        "bars": bar_dicts,
+        "warnings": list(fetch_result.warnings),
+        "quality_report": dq_report,
+        "from_cache": False,
+        "cache_hit": False,
+        "cache_stale": False,
+        "cache_key": None,
+        "cache_age_seconds": None,
+    }
+
+    if use_cache:
+        cache_key = market_data_cache.set(
+            provider_id=provider_id,
+            symbol=sym,
+            market=mkt,
+            start_date=request.start_date,
+            end_date=request.end_date,
+            value=payload,
+            interval=request.interval,
+            price_adjustment_policy=request.price_adjustment_policy,
+        )
+        payload["cache_key"] = cache_key
+
+    return payload

@@ -36,46 +36,43 @@ def covariance_matrix(
     handle_na: Literal["drop_any", "pairwise"] = "drop_any",
     annualized: bool = False,
     periods_per_year: int = 252,
+    method: Literal["sample", "ledoit_wolf"] = "sample",
 ) -> pd.DataFrame:
     """
-    Calculates sample or population covariance matrix:
-        Sigma_{i,j} = (1 / (N - ddof)) * sum_{t=1}^N (r_{i,t} - mean(r_i)) * (r_{j,t} - mean(r_j))
+    Calculates sample, population, or Ledoit-Wolf shrunk covariance matrix:
+        Sample/Pop: Sigma_{i,j} = (1 / (N - ddof)) * sum_{t=1}^N (r_{i,t} - mean(r_i)) * (r_{j,t} - mean(r_j))
+        Ledoit-Wolf (2004): Sigma_LW = delta * F + (1 - delta) * S
+            where S is the MLE sample covariance and F = (tr(S) / N) * I is the scaled identity target.
 
     Parameters:
         returns: pandas DataFrame of periodic returns for multiple assets.
                  Columns are asset identifiers; rows are time periods.
-        ddof: Degrees of freedom delta:
+        ddof: Degrees of freedom delta (used when method='sample'):
               - ddof=1: Sample covariance (unbiased).
               - ddof=0: Population covariance (maximum likelihood).
         handle_na:
-              - "drop_any": (Default & Recommended) Listwise deletion. Drops any time period
-                            where at least one asset is missing. Guarantees that all covariances
-                            are computed over the exact same time window, preventing
-                            non-positive-semidefinite artifacts caused by asynchronous panels.
-              - "pairwise": Pairwise deletion. Calculates each element (i,j) using all periods
-                            where both asset i and asset j have valid observations.
+              - "drop_any": (Default & Recommended) Listwise deletion.
+              - "pairwise": Pairwise deletion (supported for method='sample' only).
         annualized: If True, scales matrix by periods_per_year: Sigma_ann = Sigma * periods_per_year.
         periods_per_year: Scale factor for annualization (e.g. 252 for US, 250 for PSX).
+        method: Covariance estimator ('sample' or 'ledoit_wolf').
 
     Returns:
         pandas DataFrame representing the symmetric NxN covariance matrix,
         preserving original column order for both index and columns.
-
-    Raises:
-        ValueError: If observations are non-finite, insufficient (< ddof + 1),
-                    or if the resulting matrix fails numerical symmetry checks.
-
-    Notes:
-        In continuous markets, sample covariance matrices computed from aligned empirical data
-        are positive semidefinite (rank <= min(N_assets, T_periods - 1)). If T < N, the matrix
-        is singular.
     """
     _validate_returns_df(returns)
 
+    if method not in ("sample", "ledoit_wolf"):
+        raise ValueError(
+            f"Unknown covariance estimation method '{method}'. Must be 'sample' or 'ledoit_wolf'."
+        )
     if ddof not in (0, 1):
         raise ValueError(f"ddof must be 0 (population) or 1 (sample), got {ddof}.")
     if annualized and periods_per_year <= 0:
         raise ValueError(f"periods_per_year must be positive, got {periods_per_year}.")
+    if method == "ledoit_wolf" and handle_na != "drop_any":
+        raise ValueError("Ledoit-Wolf shrinkage requires handle_na='drop_any'.")
 
     asset_names = list(returns.columns)
     min_obs = ddof + 1
@@ -95,12 +92,29 @@ def covariance_matrix(
                 "Return DataFrame contains non-finite values (inf / -inf)."
             )
 
-        cov_arr = np.cov(mat, rowvar=False, ddof=ddof)
-        # For single asset, np.cov returns a 0-d scalar array; convert to 2D
-        if cov_arr.ndim == 0:
-            cov_arr = np.array([[float(cov_arr)]])
-        elif cov_arr.ndim == 1:
-            cov_arr = cov_arr.reshape((1, 1))
+        if method == "ledoit_wolf":
+            t_obs, n_assets = mat.shape
+            centered = mat - np.mean(mat, axis=0, keepdims=True)
+            s_mat = (centered.T @ centered) / float(t_obs)
+            if n_assets == 1:
+                cov_arr = s_mat.reshape((1, 1))
+            else:
+                mu = float(np.trace(s_mat) / n_assets)
+                f_mat = mu * np.eye(n_assets, dtype=float)
+                gamma_sq = float(np.sum((s_mat - f_mat) ** 2))
+                row_sq_norms = np.sum(centered ** 2, axis=1)
+                sum_outer_sq = float(np.sum(row_sq_norms ** 2))
+                pi_hat = max(0.0, (sum_outer_sq - float(t_obs) * float(np.sum(s_mat ** 2))) / (float(t_obs) ** 2))
+                delta = 0.0 if gamma_sq <= 1e-16 else float(np.clip(pi_hat / gamma_sq, 0.0, 1.0))
+                cov_arr = delta * f_mat + (1.0 - delta) * s_mat
+                cov_arr = 0.5 * (cov_arr + cov_arr.T)
+        else:
+            cov_arr = np.cov(mat, rowvar=False, ddof=ddof)
+            # For single asset, np.cov returns a 0-d scalar array; convert to 2D
+            if cov_arr.ndim == 0:
+                cov_arr = np.array([[float(cov_arr)]])
+            elif cov_arr.ndim == 1:
+                cov_arr = cov_arr.reshape((1, 1))
 
     elif handle_na == "pairwise":
         # Pairwise calculation

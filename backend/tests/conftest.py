@@ -58,6 +58,7 @@ def configure_auth_for_tests(request: pytest.FixtureRequest):
         or "test_risk_simulation_api" in request.node.nodeid
         or "test_performance_api" in request.node.nodeid
         or "test_research_api" in request.node.nodeid
+        or "test_phase6" in request.node.nodeid
         or "test_robust_api" in request.node.nodeid
         or "test_black_litterman_api" in request.node.nodeid
         or "test_risk_parity_api" in request.node.nodeid
@@ -71,6 +72,7 @@ def configure_auth_for_tests(request: pytest.FixtureRequest):
         or "test_overfitting_api" in request.node.nodeid
         or "test_reporting_api" in request.node.nodeid
         or "test_reporting_export_api" in request.node.nodeid
+        or "test_portfolios_crud_and_security" in request.node.nodeid
     ):
         app.dependency_overrides.pop(get_current_active_user, None)
         app.dependency_overrides.pop(get_current_user, None)

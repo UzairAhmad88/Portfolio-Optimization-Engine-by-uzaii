@@ -77,7 +77,7 @@ def postgres_engine(postgres_url):
 def test_postgres_fresh_migration_to_head(postgres_url):
     """
     Scope B / Gate C: Runs Alembic migrations from <base> to head on PostgreSQL,
-    verifying migration state e5f6a7b8c9d0 and complete table generation.
+    verifying migration state a7b8c9d0e1f2 and complete table generation.
     """
     env = os.environ.copy()
     env["DATABASE_URL"] = postgres_url
@@ -99,7 +99,7 @@ def test_postgres_fresh_migration_to_head(postgres_url):
         text=True,
     )
     assert res_cur.returncode == 0
-    assert "e5f6a7b8c9d0" in res_cur.stdout or "head" in res_cur.stdout
+    assert "a7b8c9d0e1f2" in res_cur.stdout or "head" in res_cur.stdout
 
     # Verify all expected tables exist in PostgreSQL schema
     engine = create_engine(postgres_url)

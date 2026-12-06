@@ -80,7 +80,7 @@ def repo_root(tmp_path: Path) -> Path:
 
     github_workflows = root / ".github" / "workflows"
     github_workflows.mkdir(parents=True)
-    (github_workflows / "ci.yml").write_text("migration_head: e5f6a7b8c9d0\n", encoding="utf-8")
+    (github_workflows / "ci.yml").write_text("migration_head: a7b8c9d0e1f2\n", encoding="utf-8")
 
     return root
 

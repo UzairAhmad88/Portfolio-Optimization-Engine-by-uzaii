@@ -496,15 +496,29 @@ def compute_overfitting_diagnostics(
 
     # 3. Higher-moment calculations on the best strategy's daily returns
     best_returns = arr[:, best_idx]
+    moments_undefined_warning: str | None = None
     if len(best_returns) >= 4:
-        raw_skew = float(stats.skew(best_returns))
-        skew = raw_skew if np.isfinite(raw_skew) else 0.0
-        # Pearson kurtosis (normal = 3.0)
-        raw_kurt = float(stats.kurtosis(best_returns, fisher=False))
-        kurt = raw_kurt if np.isfinite(raw_kurt) else 3.0
+        best_std = float(np.std(best_returns, ddof=0))
+        if best_std <= 1e-12:
+            skew = 0.0
+            kurt = 3.0
+            moments_undefined_warning = (
+                "Best strategy return series has near-zero variance (std <= 1e-12); "
+                "higher moments (skewness, kurtosis) are undefined and defaulted to normal moments (0.0, 3.0)."
+            )
+        else:
+            raw_skew = float(stats.skew(best_returns))
+            skew = raw_skew if np.isfinite(raw_skew) else 0.0
+            # Pearson kurtosis (normal = 3.0)
+            raw_kurt = float(stats.kurtosis(best_returns, fisher=False))
+            kurt = raw_kurt if np.isfinite(raw_kurt) else 3.0
     else:
         skew = 0.0
         kurt = 3.0
+        moments_undefined_warning = (
+            "Best strategy return series has fewer than 4 observations; "
+            "higher moments (skewness, kurtosis) defaulted to normal moments (0.0, 3.0)."
+        )
 
     # 4. Expected Maximum Sharpe & Deflated Sharpe Ratio
     var_trials = float(np.var(nominal_sharpes, ddof=1)) if N > 1 else 0.0
@@ -539,6 +553,8 @@ def compute_overfitting_diagnostics(
 
     # 6. Advisory warnings
     warnings: list[str] = []
+    if moments_undefined_warning:
+        warnings.append(moments_undefined_warning)
     if N < 10:
         warnings.append("Low strategy trial count (N < 10). Deflated Sharpe Ratio and PBO statistical power may be limited.")
     if pbo > 0.50:

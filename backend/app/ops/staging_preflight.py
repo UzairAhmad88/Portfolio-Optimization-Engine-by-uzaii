@@ -714,7 +714,7 @@ class StagingPreflightRunner:
         # C2: Alembic migration head alignment
         entrypoint_file = self.repo_root / "backend" / "entrypoint.sh"
         ci_file = self.repo_root / ".github" / "workflows" / "ci.yml"
-        expected_head = "e5f6a7b8c9d0"
+        expected_head = "a7b8c9d0e1f2"
         has_entrypoint_upgrade = False
         has_ci_head_match = False
 

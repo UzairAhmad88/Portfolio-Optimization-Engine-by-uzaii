@@ -209,11 +209,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentNav, onNavigate, isOpen
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
           <span>Engine Release</span>
-          <span className="font-mono" style={{ color: 'var(--text-secondary)' }}>v0.5.0</span>
+          <span className="font-mono" style={{ color: 'var(--text-secondary)' }}>v1.0.0</span>
         </div>
         <div style={{ display: 'flex', justifyContent: 'space-between' }}>
           <span>Session State</span>
-          <span style={{ color: 'var(--success)' }}>Session 09 UI</span>
+          <span style={{ color: 'var(--success)' }}>Production UI</span>
         </div>
       </div>
     </aside>

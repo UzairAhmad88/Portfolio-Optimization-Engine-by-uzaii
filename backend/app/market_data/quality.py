@@ -158,6 +158,18 @@ def audit_market_data_quality(
             continue
 
         dates = [_get_date(b) for b in sorted_bars]
+        raw_dates = [_get_date(b) for b in asset_bars]
+        if raw_dates != dates:
+            findings.append(
+                QualityFinding(
+                    rule_id="DQ_NON_MONOTONIC_DATE",
+                    severity=AnomalySeverity.WARNING,
+                    ticker=t,
+                    market=m,
+                    date=dates[0].isoformat(),
+                    message=f"Input observations for {t}:{m} were not in ascending chronological order.",
+                )
+            )
         start_date = dates[0]
         end_date = dates[-1]
 
@@ -263,6 +275,41 @@ def audit_market_data_quality(
                         market=m,
                         date=d_str,
                         message=f"Low ({l}) cannot be higher than Close ({c}).",
+                    )
+                )
+            if h is not None and o is not None and h < o:
+                findings.append(
+                    QualityFinding(
+                        rule_id="DQ_OHLC_INVERSION",
+                        severity=AnomalySeverity.ERROR,
+                        ticker=t,
+                        market=m,
+                        date=d_str,
+                        message=f"High ({h}) cannot be lower than Open ({o}).",
+                    )
+                )
+            if l is not None and o is not None and l > o:
+                findings.append(
+                    QualityFinding(
+                        rule_id="DQ_OHLC_INVERSION",
+                        severity=AnomalySeverity.ERROR,
+                        ticker=t,
+                        market=m,
+                        date=d_str,
+                        message=f"Low ({l}) cannot be higher than Open ({o}).",
+                    )
+                )
+
+            vol = b.get("volume")
+            if vol is not None and (not np.isfinite(vol) or vol < 0):
+                findings.append(
+                    QualityFinding(
+                        rule_id="DQ_NEGATIVE_VOLUME",
+                        severity=AnomalySeverity.ERROR,
+                        ticker=t,
+                        market=m,
+                        date=d_str,
+                        message=f"Volume must be finite and non-negative, received {vol}.",
                     )
                 )
 

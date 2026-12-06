@@ -317,3 +317,181 @@ def test_insufficient_observations_raises_error():
     prices = _make_synth_prices(["2025-01-02"], {"A": [100.0]})
     with pytest.raises(ValueError, match="at least 1 asset and 2 trading days"):
         run_portfolio_simulation(prices)
+
+
+def test_walk_forward_min_variance_produces_non_equal_weights_on_asymmetric_assets():
+    """
+    Regression test for P0 walk-forward defect:
+    With a low-volatility asset (LOW_VOL) and a high-volatility asset (HIGH_VOL),
+    walk-forward min_variance optimization must allocate significantly more weight
+    to LOW_VOL rather than silently falling back to 1/N equal weights (0.5 / 0.5).
+    """
+    rng = np.random.default_rng(123)
+    dates = pd.bdate_range("2025-01-02", periods=60).strftime("%Y-%m-%d").tolist()
+
+    # LOW_VOL: ~0.1% daily vol; HIGH_VOL: ~3.0% daily vol
+    low_rets = rng.normal(0.0002, 0.001, size=len(dates))
+    high_rets = rng.normal(0.0002, 0.030, size=len(dates))
+
+    p_low = 100.0 * np.cumprod(1.0 + low_rets)
+    p_high = 100.0 * np.cumprod(1.0 + high_rets)
+    prices = _make_synth_prices(dates, {"LOW_VOL": list(p_low), "HIGH_VOL": list(p_high)})
+
+    _, _, rebalance_events = run_portfolio_simulation(
+        prices=prices,
+        strategy_type="walk_forward_optimization",
+        rebalance_frequency="monthly",
+        initial_capital=100_000.0,
+        training_window=25,
+        test_window=15,
+        optimization_objective="min_variance",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    assert len(rebalance_events) >= 2
+    for ev in rebalance_events:
+        assert ev.post_weights["LOW_VOL"] > 0.85, (
+            f"Expected LOW_VOL weight > 0.85 under min_variance, got {ev.post_weights}"
+        )
+        assert ev.post_weights["HIGH_VOL"] < 0.15
+        assert ev.solver_status == "converged"
+        assert ev.solver_warnings == []
+
+
+def test_walk_forward_max_sharpe_fallback_to_min_variance_exposes_status_and_warning():
+    """
+    When all assets exhibit negative excess returns over the training window,
+    max_sharpe cannot find a positive-Sharpe tangency portfolio and must explicitly
+    fall back to min_variance while recording solver_status='fallback_min_variance'
+    and a non-empty solver_warnings list.
+    """
+    dates = pd.bdate_range("2025-01-02", periods=45).strftime("%Y-%m-%d").tolist()
+    # Both assets decline steadily with distinct volatilities so excess return < 0
+    rng = np.random.default_rng(7)
+    p_a = 100.0 * np.cumprod(1.0 - 0.004 + rng.normal(0.0, 0.002, size=len(dates)))
+    p_b = 100.0 * np.cumprod(1.0 - 0.008 + rng.normal(0.0, 0.025, size=len(dates)))
+    prices = _make_synth_prices(dates, {"A": list(p_a), "B": list(p_b)})
+
+    _, _, rebalance_events = run_portfolio_simulation(
+        prices=prices,
+        strategy_type="walk_forward_optimization",
+        rebalance_frequency="monthly",
+        initial_capital=100_000.0,
+        training_window=25,
+        test_window=15,
+        optimization_objective="max_sharpe",
+        risk_free_rate=0.05,
+    )
+
+    assert len(rebalance_events) >= 1
+    assert any(ev.solver_status == "fallback_min_variance" for ev in rebalance_events)
+    for ev in rebalance_events:
+        if ev.solver_status == "fallback_min_variance":
+            assert len(ev.solver_warnings) >= 1
+            assert any("falling back to Minimum-Variance" in w for w in ev.solver_warnings)
+            # Still allocates to lower-variance asset rather than blind 1/N
+            assert ev.post_weights["A"] > 0.80
+
+
+def test_walk_forward_fails_loudly_on_insufficient_aligned_returns():
+    """
+    Walk-forward optimization must NOT silently swallow errors and return 1/N
+    when the training window has insufficient aligned return observations (< 5)
+    due to NaNs or short windows.
+    """
+    from app.quant.optimization import OptimizationError
+
+    dates = pd.bdate_range("2025-01-02", periods=10).strftime("%Y-%m-%d").tolist()
+    prices = _make_synth_prices(
+        dates,
+        {
+            "A": [100.0, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, 101.0, 102.0, 103.0],
+            "B": [50.0, 51.0, 52.0, 53.0, 54.0, 55.0, 56.0, 57.0, 58.0, 59.0],
+        },
+    )
+
+    with pytest.raises(OptimizationError, match="aligned return observations"):
+        _solve_walk_forward_weights(
+            train_prices=prices,
+            assets=["A", "B"],
+            objective="min_variance",
+            risk_free_rate=0.02,
+            periods_per_year=252,
+        )
+
+
+def test_ledoit_wolf_covariance_estimator_validity():
+    """Verifies covariance_matrix(..., method='ledoit_wolf') returns symmetric PSD shrunk matrix."""
+    from app.quant.covariance import covariance_matrix
+
+    rng = np.random.default_rng(99)
+    rets = pd.DataFrame(
+        {
+            "A": rng.normal(0.0, 0.01, size=40),
+            "B": rng.normal(0.0, 0.03, size=40),
+            "C": rng.normal(0.0, 0.02, size=40),
+        }
+    )
+    lw_cov = covariance_matrix(rets, method="ledoit_wolf", annualized=True, periods_per_year=252)
+    assert list(lw_cov.columns) == ["A", "B", "C"]
+    arr = lw_cov.to_numpy()
+    assert np.allclose(arr, arr.T, atol=1e-12)
+    assert float(np.min(np.linalg.eigvalsh(arr))) > 0.0
+
+
+def test_report_assembler_surfaces_walk_forward_fallback_warning(tmp_path):
+    """
+    Verifies downstream ReportAssemblerService surfaces WARN_OPTIMIZER_FALLBACK
+    when a persisted backtest contains walk-forward fallback/solver warnings.
+    """
+    import json
+    from datetime import date, datetime, timezone
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.db.base import Base
+    from app.db.models import BacktestRunModel, DatasetModel, UserModel
+    from app.reports.assembler import ReportAssemblerService
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    with SessionLocal() as db:
+        user = UserModel(id="u-1", email="q@example.com", hashed_password="x", role="researcher", is_active=True)
+        ds = DatasetModel(
+            id="ds-1", user_id="u-1", filename="t.csv", source_type="csv_upload",
+            content_sha256="a" * 64, rows_examined=10, valid_rows=10, rejected_rows=0, status="completed",
+        )
+        bt = BacktestRunModel(
+            id="bt-1", user_id="u-1", dataset_id="ds-1", name="WF Fallback Test",
+            strategy_type="walk_forward_optimization", rebalance_frequency="monthly",
+            initial_capital=100_000.0, transaction_cost_bps=0.0, slippage_bps=0.0,
+            start_date=date(2025, 1, 2), end_date=date(2025, 3, 1), status="completed",
+            summary_metrics_json=json.dumps({"effective_start_date": "2025-01-02", "effective_end_date": "2025-03-01"}),
+            rebalance_events_json=json.dumps([{
+                "date": "2025-02-01",
+                "reason": "Initial Allocation",
+                "turnover": 1.0,
+                "traded_notional": 100000.0,
+                "transaction_cost": 0.0,
+                "slippage_cost": 0.0,
+                "portfolio_value_before": 100000.0,
+                "portfolio_value_after": 100000.0,
+                "pre_weights": {"A": 0.0, "B": 0.0},
+                "post_weights": {"A": 0.9, "B": 0.1},
+                "solver_status": "fallback_min_variance",
+                "solver_warnings": ["Max-Sharpe solver fell back to Minimum-Variance."],
+            }]),
+            created_at=datetime.now(timezone.utc),
+        )
+        db.add_all([user, ds, bt])
+        db.commit()
+
+        envelope, _ = ReportAssemblerService._assemble_envelope(
+            report_type="tear_sheet",
+            backtest=bt,
+            current_user=user,
+            db=db,
+        )
+        codes = [w.code for w in envelope.warnings]
+        assert "WARN_OPTIMIZER_FALLBACK" in codes
