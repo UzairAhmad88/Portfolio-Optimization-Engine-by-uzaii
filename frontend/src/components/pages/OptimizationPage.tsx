@@ -62,6 +62,7 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
 
   const handleRunOptimization = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSolving) return;
     if (!currentDataset) {
       setSolverError('No active dataset found. Please upload or register a dataset first.');
       return;
@@ -102,12 +103,22 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
     };
 
     try {
-      const result = await apiClient.optimizePortfolio(request);
-      setOptimizationResult(result);
+      let result: OptimizationResponse | null = null;
       if (typeof apiClient.createOptimizationRun === 'function') {
-        void apiClient.createOptimizationRun(request).then(() => loadOptimizationRuns()).catch(() => {});
+        const savedRun = await apiClient.createOptimizationRun(request);
+        if (savedRun.status === 'failed' || !savedRun.optimization_result?.is_success) {
+          setSolverError(savedRun.error_message || 'Numerical solver failed to find feasible allocation.');
+          setOptimizationResult(null);
+          await loadOptimizationRuns();
+          return;
+        }
+        result = savedRun.optimization_result;
+        await loadOptimizationRuns();
+      } else {
+        result = await apiClient.optimizePortfolio(request);
       }
-      if (onAnalysisComplete) {
+      setOptimizationResult(result);
+      if (onAnalysisComplete && result) {
         onAnalysisComplete(result);
       }
     } catch (err: any) {

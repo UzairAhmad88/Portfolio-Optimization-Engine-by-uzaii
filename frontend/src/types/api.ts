@@ -67,6 +67,7 @@ export interface OptimizationRunResponse {
   error_message?: string | null;
   engine_version: string;
   reproducibility: Record<string, any>;
+  optimization_result?: OptimizationResponse | null;
   executed_at: string;
   created_at: string;
 }

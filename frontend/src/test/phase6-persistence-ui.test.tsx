@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { ExecutionPage } from '../components/pages/ExecutionPage';
 import { Sidebar } from '../components/layout/Sidebar';
 import { OptimizationPage } from '../components/pages/OptimizationPage';
@@ -78,5 +78,69 @@ describe('Phase 6 UI Persistence & Disclosures', () => {
       expect(screen.getByText(/Persisted Optimization Run History \(1\)/i)).toBeInTheDocument();
     });
     expect(screen.getByText(/completed \(optimal\)/i)).toBeInTheDocument();
+  });
+
+  it('executes optimization once via createOptimizationRun without duplicate optimizePortfolio call', async () => {
+    vi.spyOn(apiClient, 'listOptimizationRuns').mockResolvedValue([]);
+    const optSpy = vi.spyOn(apiClient, 'optimizePortfolio');
+    const createSpy = vi.spyOn(apiClient, 'createOptimizationRun').mockResolvedValue({
+      id: 'opt-single',
+      user_id: 'u-1',
+      optimization_method: 'sample',
+      optimization_objective: 'min_variance',
+      risk_free_rate: 0.02,
+      weights: { 'AAPL:US': 0.6, 'MSFT:US': 0.4 },
+      expected_return: 0.14,
+      expected_volatility: 0.11,
+      sharpe_ratio: 1.09,
+      solver_status: 'optimal',
+      solver_warnings: [],
+      status: 'completed',
+      engine_version: '1.0.0',
+      reproducibility: {},
+      optimization_result: {
+        is_success: true,
+        portfolio_name: 'Standard Mean-Variance Universe',
+        dataset_id: 'ds-1',
+        currency: 'USD',
+        objective: 'min_variance',
+        assets: ['AAPL:US', 'MSFT:US'],
+        weights: { 'AAPL:US': 0.6, 'MSFT:US': 0.4 },
+        metrics: {
+          expected_return: 0.14,
+          variance: 0.0121,
+          volatility: 0.11,
+          sharpe_ratio: 1.09,
+          total_weight: 1.0,
+          gross_exposure: 1.0,
+          is_fully_invested: true,
+          is_long_only: true,
+          has_short_positions: false,
+        },
+        is_feasible: true,
+        constraint_violations: [],
+        solver_diagnostics: {
+          solver_name: 'SciPy SLSQP',
+          status: 'optimal',
+          message: 'Converged',
+          converged: true,
+        },
+        annualization: { annualized: true, periods_per_year: 252, risk_free_rate: 0.02 },
+        date_coverage: { common_observations: 5 },
+        warnings: [],
+        errors: [],
+      },
+      executed_at: '2026-12-06T00:00:00Z',
+      created_at: '2026-12-06T00:00:00Z',
+    });
+
+    render(<OptimizationPage />);
+    const submitBtn = screen.getByRole('button', { name: /Solve Optimal Allocation/i });
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(optSpy).not.toHaveBeenCalled();
   });
 });

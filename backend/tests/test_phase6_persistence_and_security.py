@@ -122,6 +122,9 @@ def test_optimization_run_persistence_ownership_and_failed_solver():
     assert run_data["status"] == "completed"
     assert run_data["weights"] is not None
     assert run_data["dataset_hash"] == up.json()["content_sha256"]
+    assert run_data["optimization_result"] is not None
+    assert run_data["optimization_result"]["is_success"] is True
+    assert run_data["optimization_result"]["weights"] == pytest.approx(run_data["weights"])
     run_id = run_data["id"]
 
     # Failed optimization (infeasible target return = 50.0) is NEVER stored as completed

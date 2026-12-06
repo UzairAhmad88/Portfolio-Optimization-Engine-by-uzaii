@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from app.auth.dependencies import check_dataset_access
 from app.db.models import OptimizationRunModel, PortfolioModel, UserModel
 from app.market_data.repository import get_dataset_by_id
-from app.portfolio.models import OptimizationRequest
+from app.portfolio.models import OptimizationRequest, OptimizationResponse
 from app.portfolio.optimization_service import execute_portfolio_optimization
 from app.security.audit import record_audit_event
 
@@ -49,6 +49,10 @@ class OptimizationRunResponse(BaseModel):
     error_message: str | None = None
     engine_version: str
     reproducibility: dict[str, Any] = Field(default_factory=dict)
+    optimization_result: OptimizationResponse | None = Field(
+        default=None,
+        description="Full OptimizationResponse returned on creation to avoid duplicate execution.",
+    )
     executed_at: str
     created_at: str
 
@@ -169,7 +173,9 @@ def create_persisted_optimization_run(
         )
         session.commit()
         session.refresh(model)
-        return _model_to_response(model)
+        resp = _model_to_response(model)
+        resp.optimization_result = result
+        return resp
 
     # Failed optimization: never store as completed
     err_msg = "; ".join(result.errors) if result.errors else "Optimization solver failed."
@@ -212,7 +218,9 @@ def create_persisted_optimization_run(
     )
     session.commit()
     session.refresh(model)
-    return _model_to_response(model)
+    resp = _model_to_response(model)
+    resp.optimization_result = result
+    return resp
 
 
 def list_persisted_optimization_runs(
@@ -242,7 +250,21 @@ def get_persisted_optimization_run(
     run_id: str,
 ) -> OptimizationRunResponse:
     m = session.get(OptimizationRunModel, run_id)
-    if m is None or (m.user_id != current_user.id and current_user.role != "admin"):
+    if m is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Optimization run '{run_id}' was not found.",
+        )
+    if m.user_id != current_user.id and current_user.role != "admin":
+        record_audit_event(
+            session,
+            event_type="auth.access_denied",
+            action="read",
+            outcome="denied",
+            user_id=current_user.id,
+            resource_type="optimization_run",
+            resource_id=run_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Optimization run '{run_id}' was not found.",
@@ -256,7 +278,21 @@ def delete_persisted_optimization_run(
     run_id: str,
 ) -> dict[str, str]:
     m = session.get(OptimizationRunModel, run_id)
-    if m is None or (m.user_id != current_user.id and current_user.role != "admin"):
+    if m is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Optimization run '{run_id}' was not found.",
+        )
+    if m.user_id != current_user.id and current_user.role != "admin":
+        record_audit_event(
+            session,
+            event_type="auth.access_denied",
+            action="delete",
+            outcome="denied",
+            user_id=current_user.id,
+            resource_type="optimization_run",
+            resource_id=run_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Optimization run '{run_id}' was not found.",
