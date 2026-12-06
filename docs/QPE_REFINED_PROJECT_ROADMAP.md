@@ -20,7 +20,7 @@ Stages are ordered by dependency and real-world financial-data impact (Section 1
 | **Stage 4** | **Phase 5: Backtesting Realism & Bias Controls** *(Completed)* | P1 | Done | Stage 3A, Stage 2 | Completed (Session 5 — timing, itemized costs, liquidity, benchmark metrics, reproducibility & disclosures) |
 | **Stage 5** | **Phase 6 Quick Wins: Execution Disclosure & Sidebar v1.0.0** *(Completed)* | P1–P2 | Done | Stage 1 | Completed (Session 6 — `ExecutionPage` disclosure, `Sidebar` `v1.0.0`, `oxlint` audit) |
 | **Stage 6** | **Phase 6: Optimization & Institutional Report Persistence** *(Completed)* | P1 | Done | Stage 1 | Completed (Session 6 — `optimization_runs`, `institutional_reports`, safe local artifact storage) |
-| **Stage 7** | **Phase 6: JWT Revocation & Security Audit Logging** *(Completed locally; backup/restore pending)* | P1 | In Progress | Stage 1, Stage 6 | `revoked_tokens` (`jti`), `audit_logs`, ownership isolation verified locally; staging backup/restore pending |
+| **Stage 7** | **Phase 6 & 7: Security Hardening, Audit Logging & Operational Readiness** *(Completed locally; staging infra pending)* | P1 | In Progress | Stage 1, Stage 6 | `revoked_tokens` (`jti`), `audit_logs`, `pg_backup_restore.sh`, runbooks, single-exec optimization, secure prod cookies; live PG/backup drill awaits staging |
 | **Stage 8** | Controlled Staging Provisioning & Acceptance | P1 | 3–5 days | Stage 7 + **Owner Approval** | Gated on Owner Infrastructure Approval |
 | **Stage 9** | Production Release Readiness & Controlled Launch | P1 | 2–3 days | Stage 8 + **Owner Approval** | Gated on Release Gate Sign-off |
 

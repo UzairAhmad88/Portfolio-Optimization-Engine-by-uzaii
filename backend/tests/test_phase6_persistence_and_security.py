@@ -376,3 +376,46 @@ def test_production_login_sets_secure_cookie(monkeypatch):
     set_cookie = r_login.headers.get("set-cookie", "").lower()
     assert "httponly" in set_cookie
     assert "secure" in set_cookie
+
+
+def test_backup_restore_script_safety_guards():
+    import os
+    import shutil
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "pg_backup_restore.sh"
+    assert script_path.is_file()
+    raw = script_path.read_bytes()
+    assert b"\r\n" not in raw, "pg_backup_restore.sh must use LF line endings for Linux/macOS Bash."
+    text = raw.decode("utf-8")
+    assert "set -x" not in text
+    assert "PGPASSWORD=" not in text
+
+    bash_bin = shutil.which("bash")
+    if not bash_bin:
+        pytest.skip("bash executable not found")
+
+    probe = subprocess.run([bash_bin, "-c", "echo ok"], capture_output=True, text=True)
+    if probe.returncode != 0:
+        pytest.skip("bash runtime unavailable on this Windows host")
+
+    # Convert Windows path to POSIX/WSL path if needed
+    script_arg = script_path.as_posix()
+    r_usage = subprocess.run([bash_bin, script_arg], capture_output=True, text=True)
+    if r_usage.returncode == 127 or "No such file" in r_usage.stderr:
+        pytest.skip("WSL bash cannot resolve Windows drive path directly")
+    assert r_usage.returncode == 1
+
+    r_noconfirm = subprocess.run([bash_bin, script_arg, "restore-disposable", "dummy.dump"], capture_output=True, text=True)
+    assert r_noconfirm.returncode == 2
+
+    prod_env = {**os.environ, "APP_ENV": "production"}
+    r_prod = subprocess.run(
+        [bash_bin, script_arg, "restore-disposable", "dummy.dump", "--confirm-disposable-restore"],
+        env=prod_env,
+        capture_output=True,
+        text=True,
+    )
+    assert r_prod.returncode == 3
+
+    r_missing = subprocess.run([bash_bin, script_arg, "verify", "non_existent_backup.dump"], capture_output=True, text=True)
+    assert r_missing.returncode == 5

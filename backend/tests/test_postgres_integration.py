@@ -119,6 +119,12 @@ def test_postgres_fresh_migration_to_head(postgres_url):
         "research_experiment_runs",
         "corporate_actions",
         "dataset_snapshots",
+        "portfolios",
+        "portfolio_allocations",
+        "optimization_runs",
+        "institutional_reports",
+        "revoked_tokens",
+        "audit_logs",
     }
     missing = required_tables - tables
     assert not missing, f"PostgreSQL database is missing required tables: {missing}"

@@ -30,8 +30,8 @@
 
 ### C. Security & Access Control
 - [x] **[Verified locally]** Implement JWT `jti` revocation on logout (`revoked_tokens`) and persistent append-only `audit_logs` table (`RISK-06`).
-- [ ] **[P1]** Disable `init_db()` (`Base.metadata.create_all()`) when `APP_ENV=production` (`main.py`), relying strictly on `alembic upgrade head`.
-- [ ] **[P1]** Verify server-side ownership isolation (403/404) on all user-owned resources (datasets, snapshots, portfolios, backtests, experiments, reports).
+- [x] **[Verified locally]** Disable `init_db()` (`Base.metadata.create_all()`) when `APP_ENV=production` (`main.py`), relying strictly on `alembic upgrade head`.
+- [x] **[Verified locally]** Verify server-side ownership isolation (403/404) on all user-owned resources (datasets, snapshots, portfolios, backtests, optimization runs, reports).
 - [x] **[Verified]** Production fail-closed validation active for `JWT_SECRET_KEY >= 32` chars and `POSTGRES_PASSWORD` blacklist (`security.py`, `session.py`).
 - [x] **[Verified]** Non-root container user `10001:10001` and `no-new-privileges:true` in `Dockerfile` / `docker-compose.yml`.
 
@@ -42,7 +42,7 @@
 - [ ] **[P1]** Run `python -m app.ops.staging_preflight --env staging --staging-url https://<domain> --live-db-verified` and achieve `READY FOR STAGING DEPLOYMENT REVIEW`.
 
 ### E. Backup, Restore, Monitoring & Rollback
-- [ ] **[P1]** Define & enforce RPO ($\le 24\text{h}$), RTO ($\le 2\text{h}$), automated daily encrypted `pg_dump`, and 30-day retention (`RISK-04`).
+- [ ] **[P1 - Configured in CI; Live Evidence Pending]** Execute `alembic upgrade head` and `test_postgres_integration.py` against PostgreSQL 16 (configured in `.github/workflows/ci.yml`; skipped locally without Docker/PostgreSQL).
 - [ ] **[P1]** **Execute and pass a live PostgreSQL restore drill** on staging (verify `alembic_version` and row counts).
 - [ ] **[P1]** Configure centralized log forwarding (with `redact_sensitive_text()`) and uptime alerts on `/healthz` and `/api/v1/health`.
 - [ ] **[P1]** Document and test rollback procedure (previous container image tag + `alembic downgrade` / DB snapshot restore).

@@ -7,8 +7,8 @@
 ---
 
 ## 1. Controlled Event Taxonomy (`backend/app/security/audit.py`)
-- `auth.login`, `auth.logout`, `auth.register`, `auth.token_revoked`, `auth.access_denied`
-- `portfolio.ownership_violation`
+- `auth.login`, `auth.logout`, `auth.register`, `auth.token_revoked`, `auth.access_denied` (emitted on cross-user dataset, optimization-run, and report access)
+- `portfolio.ownership_violation` (emitted on cross-user portfolio lookup/mutation)
 - `optimization_run.created`, `optimization_run.failed`, `optimization_run.deleted`
 - `report.generated`, `report.generation_failed`, `report.downloaded`, `report.deleted`
 - `account.updated`

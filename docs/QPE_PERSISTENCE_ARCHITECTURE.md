@@ -23,3 +23,5 @@
 - Deleting an `institutional_reports` row deletes its local PDF artifact.
 - `audit_logs` has no `ON DELETE CASCADE` on `user_id` so audit history survives user deletion.
 - Automated backup and restore drills are **NOT IMPLEMENTED** in local dev and remain required before production launch.
+- **Stateless vs Persistent Optimization:** `/api/v1/portfolios/optimize` is intentionally retained as a stateless optimization endpoint for interactive/legacy callers; `/api/v1/optimization-runs` provides durable user-owned optimization persistence.
+- **Production Schema Governance:** `main.py` skips `init_db()` (`Base.metadata.create_all()`) when `APP_ENV=production|prod`, requiring all production schema changes to run through Alembic (`a7b8c9d0e1f2`).
