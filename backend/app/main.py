@@ -15,15 +15,19 @@ logger = logging.getLogger("app.main")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Validate production security configuration (fails closed if insecure in production)
-    from app.auth.security import validate_production_configuration
+    from app.auth.security import is_production_environment, validate_production_configuration
     validate_production_configuration()
 
-    # Initialize database tables on application startup
-    try:
-        init_db()
-        logger.info("Database schema initialized successfully.")
-    except Exception as exc:
-        logger.warning("Database schema initialization encountered an error: %s", exc)
+    # Initialize database tables on application startup in non-production environments only.
+    # Production schemas must be managed exclusively via Alembic migrations.
+    if is_production_environment():
+        logger.info("Production mode active: skipping init_db(); schema managed via Alembic.")
+    else:
+        try:
+            init_db()
+            logger.info("Database schema initialized successfully.")
+        except Exception as exc:
+            logger.warning("Database schema initialization encountered an error: %s", exc)
     yield
 
 

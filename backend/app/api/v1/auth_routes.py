@@ -21,7 +21,7 @@ from app.auth.schemas import (
     UserRegisterRequest,
     UserResponse,
 )
-from app.auth.security import create_access_token, decode_access_token
+from app.auth.security import create_access_token, decode_access_token, is_production_environment
 from app.auth.service import (
     AccountDisabledError,
     AuthenticationError,
@@ -55,6 +55,15 @@ def register_user_endpoint(
 ) -> UserResponse:
     try:
         user = register_user(session, request)
+        record_audit_event(
+            session,
+            event_type="auth.register",
+            action="register",
+            outcome="success",
+            user_id=user.id,
+            resource_type="user",
+            resource_id=user.id,
+        )
         return UserResponse.model_validate(user)
     except UserAlreadyExistsError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -137,8 +146,12 @@ def login_endpoint(
         source_ip=client_ip,
     )
 
-    # Configure HttpOnly cookie for web browser session security
-    is_secure = os.environ.get("COOKIE_SECURE", "false").lower() in ("true", "1", "yes")
+    # Configure HttpOnly cookie for web browser session security (enforce Secure in production)
+    cookie_secure_env = os.environ.get("COOKIE_SECURE", "").strip().lower()
+    if is_production_environment():
+        is_secure = cookie_secure_env not in ("false", "0", "no")
+    else:
+        is_secure = cookie_secure_env in ("true", "1", "yes")
     response.set_cookie(
         key="access_token",
         value=access_token,

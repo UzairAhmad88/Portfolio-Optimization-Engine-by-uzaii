@@ -199,6 +199,19 @@ def check_dataset_access(
         user.id,
         dataset.user_id,
     )
+    try:
+        from app.security.audit import record_audit_event
+        record_audit_event(
+            session,
+            event_type="auth.access_denied",
+            action="dataset_access",
+            outcome="denied",
+            user_id=user.id,
+            resource_type="dataset",
+            resource_id=dataset_id,
+        )
+    except Exception as exc:
+        logger.warning("Failed to record dataset access-denied audit event: %s", exc)
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="You do not have permission to access this private dataset.",

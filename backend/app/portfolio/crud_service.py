@@ -183,6 +183,19 @@ def _get_owned_portfolio_or_404(
             detail=f"Portfolio '{portfolio_id}' not found.",
         )
     if record.user_id != current_user.id and current_user.role != "admin":
+        try:
+            from app.security.audit import record_audit_event
+            record_audit_event(
+                session,
+                event_type="portfolio.ownership_violation",
+                action="access",
+                outcome="denied",
+                user_id=current_user.id,
+                resource_type="portfolio",
+                resource_id=portfolio_id,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Portfolio '{portfolio_id}' not found.",

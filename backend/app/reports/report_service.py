@@ -231,7 +231,21 @@ def get_persisted_report(
     report_id: str,
 ) -> InstitutionalReportRecordResponse:
     m = session.get(InstitutionalReportModel, report_id)
-    if m is None or (m.user_id != current_user.id and current_user.role != "admin"):
+    if m is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Institutional report '{report_id}' was not found.",
+        )
+    if m.user_id != current_user.id and current_user.role != "admin":
+        record_audit_event(
+            session,
+            event_type="auth.access_denied",
+            action="read",
+            outcome="denied",
+            user_id=current_user.id,
+            resource_type="institutional_report",
+            resource_id=report_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Institutional report '{report_id}' was not found.",
@@ -247,7 +261,21 @@ def download_persisted_report(
     storage: ArtifactStorageBackend = default_artifact_storage,
 ) -> tuple[bytes, str]:
     m = session.get(InstitutionalReportModel, report_id)
-    if m is None or (m.user_id != current_user.id and current_user.role != "admin"):
+    if m is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Institutional report '{report_id}' was not found.",
+        )
+    if m.user_id != current_user.id and current_user.role != "admin":
+        record_audit_event(
+            session,
+            event_type="auth.access_denied",
+            action="download",
+            outcome="denied",
+            user_id=current_user.id,
+            resource_type="institutional_report",
+            resource_id=report_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Institutional report '{report_id}' was not found.",
@@ -286,7 +314,21 @@ def delete_persisted_report(
     storage: ArtifactStorageBackend = default_artifact_storage,
 ) -> dict[str, str]:
     m = session.get(InstitutionalReportModel, report_id)
-    if m is None or (m.user_id != current_user.id and current_user.role != "admin"):
+    if m is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Institutional report '{report_id}' was not found.",
+        )
+    if m.user_id != current_user.id and current_user.role != "admin":
+        record_audit_event(
+            session,
+            event_type="auth.access_denied",
+            action="delete",
+            outcome="denied",
+            user_id=current_user.id,
+            resource_type="institutional_report",
+            resource_id=report_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Institutional report '{report_id}' was not found.",

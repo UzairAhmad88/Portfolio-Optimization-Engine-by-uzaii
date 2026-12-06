@@ -252,3 +252,124 @@ def test_alembic_upgrade_downgrade_and_data_preservation(tmp_path: Path):
         text=True,
     )
     assert res_reup.returncode == 0, res_reup.stderr
+
+
+def test_corrupted_and_missing_artifact_rejected_and_cleanup_preserves_valid_revocations(tmp_path: Path):
+    from app.reports.report_service import download_persisted_report, delete_persisted_report
+
+    client = TestClient(app)
+    user_a_id, headers_a, _ = _register_and_login(client, "p61_art_a")
+    _, headers_b, _ = _register_and_login(client, "p61_art_b")
+
+    up = client.post(
+        "/api/v1/market-data/uploads",
+        files={"file": ("art_p61.csv", io.BytesIO(SAMPLE_CSV), "text/csv")},
+        headers=headers_a,
+    )
+    ds_id = up.json()["dataset_id"]
+    bt = client.post(
+        "/api/v1/backtests",
+        json={
+            "dataset_id": ds_id,
+            "name": "P6.1 Artifact Test",
+            "strategy_type": "equal_weight",
+            "assets": ["AAPL:US", "MSFT:US"],
+            "rebalance_frequency": "buy_and_hold",
+        },
+        headers=headers_a,
+    )
+    bt_id = bt.json()["id"]
+
+    storage = LocalArtifactStorageBackend(base_dir=tmp_path / "art_check")
+    with get_db_session() as session:
+        from app.db.models import UserModel
+        user_a = session.get(UserModel, user_a_id)
+        rec = create_persisted_report(
+            session,
+            user_a,
+            InstitutionalReportCreateRequest(backtest_id=bt_id, report_type="fact_sheet", report_title="P6.1 Fact"),
+            storage=storage,
+            pdf_renderer=lambda _h: b"%PDF-1.4\n%original\n",
+        )
+        # Valid download succeeds
+        pdf_bytes, _ = download_persisted_report(session, user_a, rec.id, storage=storage)
+        assert pdf_bytes.startswith(b"%PDF-1.4")
+
+        # Tamper artifact on disk -> SHA-256 mismatch -> 500
+        art_path = (tmp_path / "art_check") / f"{rec.id}.pdf"
+        art_path.write_bytes(b"%PDF-1.4\n%tampered\n")
+        with pytest.raises(Exception):
+            download_persisted_report(session, user_a, rec.id, storage=storage)
+
+        # Missing artifact on disk -> 500
+        art_path.unlink()
+        with pytest.raises(Exception):
+            download_persisted_report(session, user_a, rec.id, storage=storage)
+
+        delete_persisted_report(session, user_a, rec.id, storage=storage)
+
+    # Verify cross-user portfolio access logs portfolio.ownership_violation
+    port = client.post(
+        "/api/v1/portfolios",
+        json={"name": "P6.1 Port", "allocations": [{"symbol": "AAPL:US", "weight": 1.0}]},
+        headers=headers_a,
+    )
+    assert port.status_code == 201
+    port_id = port.json()["id"]
+    assert client.get(f"/api/v1/portfolios/{port_id}", headers=headers_b).status_code == 404
+
+    logs_b = client.get("/api/v1/audit-logs", headers=headers_b).json()
+    assert any(e["event_type"] == "portfolio.ownership_violation" and e["resource_id"] == port_id for e in logs_b)
+
+    # Verify logout cleanup never deletes still-valid revoked tokens
+    tok_valid = create_access_token(subject=user_a_id, expires_delta=timedelta(minutes=30))
+    jti_valid = decode_access_token(tok_valid)["jti"]
+    with get_db_session() as session:
+        session.add(
+            RevokedTokenModel(
+                jti=jti_valid,
+                user_id=user_a_id,
+                token_type="access",
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=30),
+                revoked_at=datetime.now(timezone.utc),
+                reason="test_valid",
+            )
+        )
+        session.commit()
+
+    # Logout another token -> triggers cleanup -> jti_valid MUST remain in revoked_tokens
+    client.post("/api/v1/auth/logout", headers=headers_a)
+    with get_db_session() as session:
+        assert session.get(RevokedTokenModel, jti_valid) is not None
+
+
+def test_production_lifespan_skips_init_db(monkeypatch):
+    import asyncio
+    from app.main import app as fastapi_app, lifespan
+
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("JWT_SECRET_KEY", "a_very_secure_random_secret_key_for_prod_testing_123456")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:StrongProdPass99!@localhost:5432/qpe")
+
+    called = {"init_db": False}
+    monkeypatch.setattr("app.main.init_db", lambda: called.__setitem__("init_db", True))
+
+    async def _run():
+        async with lifespan(fastapi_app):
+            pass
+
+    asyncio.run(_run())
+    assert called["init_db"] is False
+
+
+def test_production_login_sets_secure_cookie(monkeypatch):
+    client = TestClient(app)
+    _, _, email = _register_and_login(client, "p7_prod_cookie")
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("JWT_SECRET_KEY", "a_very_secure_random_secret_key_for_prod_testing_123456")
+    monkeypatch.delenv("COOKIE_SECURE", raising=False)
+    r_login = client.post("/api/v1/auth/login", json={"email": email, "password": "SecurePass123!"})
+    assert r_login.status_code == 200
+    set_cookie = r_login.headers.get("set-cookie", "").lower()
+    assert "httponly" in set_cookie
+    assert "secure" in set_cookie
