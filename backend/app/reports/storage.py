@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from hashlib import sha256
+import os
 from pathlib import Path
 import re
 
@@ -46,9 +47,9 @@ class LocalArtifactStorageBackend(ArtifactStorageBackend):
 
     def __init__(self, base_dir: Path | None = None) -> None:
         if base_dir is None:
-            base_dir = Path(__file__).resolve().parents[2] / "data" / "report_artifacts"
+            env_dir = os.environ.get("ARTIFACT_STORAGE_DIR", "").strip()
+            base_dir = Path(env_dir) if env_dir else Path(__file__).resolve().parents[2] / "data" / "report_artifacts"
         self.base_dir = base_dir.resolve()
-        self.base_dir.mkdir(parents=True, exist_ok=True)
 
     def _resolve_safe_path(self, artifact_key: str) -> Path:
         if not _VALID_ARTIFACT_KEY_RE.match(artifact_key):
@@ -62,6 +63,7 @@ class LocalArtifactStorageBackend(ArtifactStorageBackend):
         if not content or not content.startswith(b"%PDF"):
             raise ArtifactStorageError("Artifact content must be a valid PDF binary.")
         artifact_key = f"{report_id}.pdf"
+        self.base_dir.mkdir(parents=True, exist_ok=True)
         path = self._resolve_safe_path(artifact_key)
         digest = sha256(content).hexdigest()
         path.write_bytes(content)

@@ -22,7 +22,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Create unprivileged application user and runtime directories
 RUN groupadd -g 10001 appgroup && \
     useradd -u 10001 -g appgroup -s /bin/sh -m appuser && \
-    mkdir -p /app/tmp && \
+    mkdir -p /app/tmp /app/data/report_artifacts && \
+    chown -R appuser:appgroup /app/data && \
     chmod 1777 /app/tmp
 
 WORKDIR /app

@@ -419,3 +419,36 @@ def test_backup_restore_script_safety_guards():
 
     r_missing = subprocess.run([bash_bin, script_arg, "verify", "non_existent_backup.dump"], capture_output=True, text=True)
     assert r_missing.returncode == 5
+
+
+def test_artifact_storage_lazy_dir_creation_and_docker_permissions(tmp_path: Path, monkeypatch):
+    # Lazy directory creation ensures module import / instantiation does not require
+    # immediate write access to parent directories (e.g., /app in non-root containers).
+    lazy_dir = tmp_path / "nested" / "artifacts"
+    storage = LocalArtifactStorageBackend(base_dir=lazy_dir)
+    assert not lazy_dir.exists()
+
+    # ARTIFACT_STORAGE_DIR override is respected when base_dir is omitted
+    env_dir = tmp_path / "env_artifacts"
+    monkeypatch.setenv("ARTIFACT_STORAGE_DIR", str(env_dir))
+    env_storage = LocalArtifactStorageBackend()
+    assert env_storage.base_dir == env_dir.resolve()
+    assert not env_dir.exists()
+
+    # save_pdf creates the directory lazily and persists the PDF
+    report_id = "12345678-1234-5678-1234-567812345678"
+    key, digest, size = env_storage.save_pdf(report_id, b"%PDF-1.4\n%lazy\n")
+    assert env_dir.is_dir()
+    assert size > 0
+    assert env_storage.read_pdf(key, expected_sha256=digest).startswith(b"%PDF-1.4")
+
+    # Verify Dockerfile provisions /app/data/report_artifacts for unprivileged appuser
+    repo_root = Path(__file__).resolve().parents[2]
+    dockerfile_text = (repo_root / "backend" / "Dockerfile").read_text(encoding="utf-8")
+    assert "/app/data/report_artifacts" in dockerfile_text
+    assert "chown -R appuser:appgroup /app/data" in dockerfile_text
+
+    # Verify docker-compose backend healthcheck targets /api/v1/health
+    compose_text = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "/api/v1/health" in compose_text
+    assert "start_period: 30s" in compose_text

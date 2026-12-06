@@ -342,9 +342,20 @@ jobs:
       - name: Dump Container Logs on Failure
         if: failure()
         run: |
-          echo "=== DUMPING COMPOSE LOGS DUE TO FAILURE ==="
-          docker compose logs --tail=100
-          docker compose ps
+          echo "=== COMPOSE CONTAINER STATUS ==="
+          docker compose ps -a
+          echo "=== CONTAINER STATE & HEALTH DIAGNOSTICS ==="
+          for c in quant_portfolio_postgres quant_portfolio_backend quant_portfolio_frontend; do
+            echo "--- ${c} ---"
+            docker inspect --format='Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}} Health={{if .State.Health}}{{.State.Health.Status}} (FailingStreak={{.State.Health.FailingStreak}}){{else}}none{{end}}' "$c" 2>/dev/null || echo "Container not found"
+            docker inspect --format='{{if .State.Health}}{{range .State.Health.Log}}HealthLog[exit={{.ExitCode}}]: {{.Output}}{{end}}{{end}}' "$c" 2>/dev/null || true
+          done
+          echo "=== BACKEND CONTAINER LOGS ==="
+          docker compose logs --no-color --tail=150 backend || true
+          echo "=== POSTGRES CONTAINER LOGS ==="
+          docker compose logs --no-color --tail=100 postgres || true
+          echo "=== FRONTEND CONTAINER LOGS ==="
+          docker compose logs --no-color --tail=50 frontend || true
 
       - name: Teardown and Cleanup
         if: always()
