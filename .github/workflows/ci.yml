@@ -193,12 +193,42 @@ jobs:
       - name: Verify PostgreSQL Schema & Migration Head
         run: |
           echo "Checking Alembic migration head in containerized PostgreSQL..."
-          version=$(docker compose exec -T -e PGPASSWORD="${POSTGRES_PWD}" postgres psql -U quant_ci_user -d quant_portfolio_ci_db -t -c "SELECT version_num FROM alembic_version;" | xargs)
-          echo "Observed Alembic migration version: '${version}'"
-          if [ "$version" != "a7b8c9d0e1f2" ]; then
-            echo "ERROR: Expected migration head 'a7b8c9d0e1f2', got '${version}'"
-            exit 1
-          fi
+          docker compose exec -T backend python - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          def parse_revs(args: list[str]) -> list[str]:
+              res = subprocess.run(args, capture_output=True, text=True, check=True)
+              revs: list[str] = []
+              for raw in res.stdout.splitlines():
+                  line = raw.strip()
+                  if not line:
+                      continue
+                  m = re.match(r"^([0-9a-f]+)(?:\s+\(head\))?$", line)
+                  if m:
+                      revs.append(m.group(1))
+              return revs
+
+          expected_heads = parse_revs([sys.executable, "-m", "alembic", "heads"])
+          applied_revs = parse_revs([sys.executable, "-m", "alembic", "current"])
+
+          if len(expected_heads) != 1:
+              print(f"ERROR: Expected exactly 1 repository Alembic head, found {len(expected_heads)}: {expected_heads}", file=sys.stderr)
+              sys.exit(1)
+          if len(applied_revs) != 1:
+              print(f"ERROR: Expected exactly 1 applied database revision, found {len(applied_revs)}: {applied_revs}", file=sys.stderr)
+              sys.exit(1)
+
+          expected_head = expected_heads[0]
+          applied_rev = applied_revs[0]
+          print(f"Expected Alembic head:     {expected_head}")
+          print(f"Applied database revision: {applied_rev}")
+
+          if applied_rev != expected_head:
+              print(f"ERROR: Database revision mismatch (expected {expected_head}, got {applied_rev})", file=sys.stderr)
+              sys.exit(1)
+          PY
 
       - name: Execute Application Runtime Smoke Tests
         run: |
