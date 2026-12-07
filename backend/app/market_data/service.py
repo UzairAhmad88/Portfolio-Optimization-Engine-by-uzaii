@@ -21,8 +21,8 @@ from app.market_data.cache import market_data_cache
 
 REQUIRED_COLUMNS = {"date", "ticker", "market", "close", "currency"}
 OPTIONAL_COLUMNS = {"open", "high", "low", "adjusted_close", "volume"}
-PRICE_COLUMNS = {"close", "open", "high", "low", "adjusted_close"}
-OPTIONAL_PRICE_COLUMNS = {"open", "high", "low", "adjusted_close"}
+PRICE_COLUMNS = {"close", "open", "high", "low", "adjusted_close", "adj_close"}
+OPTIONAL_PRICE_COLUMNS = {"open", "high", "low", "adjusted_close", "adj_close"}
 MAX_ROWS = 250_000
 CACHE_TTL_SECONDS = 60
 CACHE_MAX_ENTRIES = 64
@@ -47,21 +47,26 @@ def get_dataset_registry_capacity() -> int:
 
 def set_dataset_registry_capacity(capacity: int) -> None:
     global _dataset_capacity
-    evicted_ids: list[str] = []
     with _DATASETS_LOCK:
         if capacity < 1:
             raise ValueError("Registry capacity must be at least 1.")
         _dataset_capacity = capacity
         while len(_DATASETS) > _dataset_capacity:
-            ev_id, _ = _DATASETS.popitem(last=False)
-            evicted_ids.append(ev_id)
+            _DATASETS.popitem(last=False)
 
-    if evicted_ids:
-        with get_db_session() as session:
-            for ev_id in evicted_ids:
-                ds = repository.get_dataset_by_id(session, ev_id)
-                if ds is not None:
-                    session.delete(ds)
+
+def is_dataset_cached(dataset_id: str) -> bool:
+    with _DATASETS_LOCK:
+        return dataset_id in _DATASETS
+
+
+def _cache_put_dataset(dataset_id: str, metadata: dict, rows: list[dict]) -> None:
+    with _DATASETS_LOCK:
+        if dataset_id not in _DATASETS:
+            while len(_DATASETS) >= _dataset_capacity:
+                _DATASETS.popitem(last=False)
+        _DATASETS[dataset_id] = {"metadata": metadata, "rows": rows}
+        _DATASETS.move_to_end(dataset_id)
 
 
 def get_dataset_registry_size() -> int:
@@ -252,6 +257,16 @@ def validate_csv(raw: bytes) -> dict:
                 else:
                     opt_prices[col] = val
 
+        # Reconcile adjusted_close and adj_close alias
+        adj_long = opt_prices.get("adjusted_close")
+        adj_short = opt_prices.get("adj_close")
+        if adj_long is not None and adj_short is not None and not math.isclose(adj_long, adj_short, rel_tol=1e-9, abs_tol=1e-12):
+            row_reasons.append("Conflicting adjusted_close and adj_close values.")
+        canonical_adj = adj_long if adj_long is not None else adj_short
+        if "adjusted_close" in frame.columns or "adj_close" in frame.columns:
+            opt_prices["adjusted_close"] = canonical_adj
+            opt_prices.pop("adj_close", None)
+
         # High/Low consistency
         hi = opt_prices.get("high")
         lo = opt_prices.get("low")
@@ -322,6 +337,8 @@ def validate_csv(raw: bytes) -> dict:
     errors.sort(key=lambda x: x["row"])
 
     for col in OPTIONAL_COLUMNS:
+        if col == "adjusted_close" and ("adjusted_close" in frame.columns or "adj_close" in frame.columns):
+            continue
         if col not in frame.columns:
             warnings.append({"message": f"Optional column '{col}' is not present."})
     if valid_frame.empty:
@@ -421,25 +438,8 @@ def register_csv_dataset(
         )
         metadata = _build_metadata_from_model(created_dataset)
 
-    # Update in-memory registry cache and evict from DB if capacity exceeded
-    evicted_ids: list[str] = []
-    with _DATASETS_LOCK:
-        while len(_DATASETS) >= _dataset_capacity:
-            ev_id, _ = _DATASETS.popitem(last=False)
-            evicted_ids.append(ev_id)
-        _DATASETS[dataset_id] = {
-            "metadata": metadata,
-            "rows": [dict(r) for r in report["valid_data"]],
-        }
-        _DATASETS.move_to_end(dataset_id)
-
-    if evicted_ids:
-        with get_db_session() as session:
-            for ev_id in evicted_ids:
-                ds = repository.get_dataset_by_id(session, ev_id)
-                if ds is not None:
-                    session.delete(ds)
-        market_data_cache.invalidate_provider("csv_upload")
+    # Update in-memory LRU cache only; never delete persistent DB records on cache eviction
+    _cache_put_dataset(dataset_id, metadata, [dict(r) for r in report["valid_data"]])
 
     return metadata
 
@@ -477,11 +477,8 @@ def get_dataset_metadata(dataset_id: str) -> dict:
             )
         metadata = _build_metadata_from_model(model)
 
-    # Populate cache
-    with _DATASETS_LOCK:
-        if dataset_id not in _DATASETS:
-            _DATASETS[dataset_id] = {"metadata": metadata, "rows": []}
-            _DATASETS.move_to_end(dataset_id)
+    # Populate in-memory cache (respecting capacity)
+    _cache_put_dataset(dataset_id, metadata, [])
 
     return metadata
 
@@ -526,9 +523,7 @@ def get_dataset_rows(dataset_id: str) -> list[dict]:
             for b in bars
         ]
 
-    with _DATASETS_LOCK:
-        _DATASETS[dataset_id] = {"metadata": metadata, "rows": rows}
-        _DATASETS.move_to_end(dataset_id)
+    _cache_put_dataset(dataset_id, metadata, rows)
 
     return [dict(r) for r in rows]
 

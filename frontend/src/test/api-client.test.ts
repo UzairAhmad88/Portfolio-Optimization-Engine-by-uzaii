@@ -2154,6 +2154,54 @@ describe('API Client Layer', () => {
     expect(result.expected_hash).toBe('c'.repeat(64));
     expect(result.computed_hash).toBe('c'.repeat(64));
   });
+
+  it('P0-F: sends Content-Type application/json on JSON POST/PATCH calls without breaking FormData or bodyless requests', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      return {
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({}),
+      } as Response;
+    });
+
+    // 1. Previously missing JSON POST methods now include Content-Type: application/json
+    await apiClient.createExperiment({
+      name: 'Exp 1',
+      dataset_id: 'ds-1',
+      assets: ['AAPL:US', 'MSFT:US'],
+    } as any);
+    const expInit = fetchSpy.mock.calls[0][1]!;
+    expect(new Headers(expInit.headers).get('Content-Type')).toBe('application/json');
+    expect(expInit.credentials).toBe('include');
+
+    await apiClient.updateExperiment('exp-1', { name: 'Exp Updated' } as any);
+    const patchInit = fetchSpy.mock.calls[1][1]!;
+    expect(patchInit.method).toBe('PATCH');
+    expect(new Headers(patchInit.headers).get('Content-Type')).toBe('application/json');
+
+    await apiClient.optimizeRobustPortfolio({ dataset_id: 'ds-1' } as any);
+    const robustInit = fetchSpy.mock.calls[2][1]!;
+    expect(new Headers(robustInit.headers).get('Content-Type')).toBe('application/json');
+
+    // 2. FormData multipart upload must NOT manually set Content-Type (browser sets boundary)
+    const csvFile = new File(['date,ticker,market,close,currency\n2025-01-02,AAPL,US,100,USD\n'], 'data.csv', {
+      type: 'text/csv',
+    });
+    await apiClient.uploadCsv(csvFile);
+    const uploadInit = fetchSpy.mock.calls[3][1]!;
+    expect(uploadInit.body).toBeInstanceOf(FormData);
+    expect(new Headers(uploadInit.headers).has('Content-Type')).toBe(false);
+    expect(uploadInit.credentials).toBe('include');
+
+    // 3. Bodyless GET / POST requests do not receive Content-Type: application/json
+    await apiClient.getHealth();
+    const healthInit = fetchSpy.mock.calls[4][1]!;
+    expect(new Headers(healthInit.headers).has('Content-Type')).toBe(false);
+
+    await apiClient.logout();
+    const logoutInit = fetchSpy.mock.calls[5][1]!;
+    expect(new Headers(logoutInit.headers).has('Content-Type')).toBe(false);
+  });
 });
 
 

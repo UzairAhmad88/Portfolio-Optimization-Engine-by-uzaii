@@ -15,7 +15,7 @@ EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
 
 class UserRegisterRequest(BaseModel):
     """
-    Payload for creating a new named researcher or admin account.
+    Payload for creating a new public researcher account.
     """
 
     email: str = Field(..., description="User email address (case-insensitive).")
@@ -28,8 +28,8 @@ class UserRegisterRequest(BaseModel):
     full_name: str | None = Field(
         None, max_length=150, description="Optional full name or display name."
     )
-    role: Literal["researcher", "admin"] = Field(
-        default="researcher", description="Assigned role: researcher or admin."
+    role: Literal["researcher"] = Field(
+        default="researcher", description="Public registration role (fixed to researcher)."
     )
 
     @field_validator("email")

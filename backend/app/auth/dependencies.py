@@ -112,7 +112,12 @@ def get_current_user(
         except HTTPException:
             raise
         except Exception as exc:
-            logger.warning("Revocation lookup error: %s", exc)
+            logger.error("Revocation lookup failed (%s); failing closed.", type(exc).__name__)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Authentication service is temporarily unavailable.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
     user_id = payload.get("sub")
     if not user_id:

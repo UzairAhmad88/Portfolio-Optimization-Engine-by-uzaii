@@ -305,6 +305,122 @@ def compute_uncertainty_radii(
     return radii
 
 
+def compute_ellipsoidal_uncertainty_matrix(
+    assets: Sequence[str],
+    cov_matrix: np.ndarray,
+    uncertainty_config: ExpectedReturnUncertaintyConfig,
+    observation_count: int | None = None,
+) -> np.ndarray:
+    """
+    Constructs the positive semi-definite ellipsoidal uncertainty matrix M in:
+        U_ellip = { mu : (mu - mu_hat)^T M^{-1} (mu - mu_hat) <= 1 }
+    so that the exact worst-case portfolio expected return is:
+        min_{mu in U_ellip} w^T mu = w^T mu_hat - sqrt(w^T M w).
+
+    - In standard-error mode: M = (kappa^2 / T) * Sigma_shrunk, where Sigma_shrunk / T
+      is the covariance matrix of the sample-mean estimator mu_hat.
+    - When explicit absolute_radius or per_asset_radius is supplied: M = diag(delta_i^2),
+      an axis-aligned ellipsoid with marginal semi-axes delta_i.
+    """
+    n = len(assets)
+    if uncertainty_config.model != UncertaintyModelType.ELLIPSOIDAL:
+        raise ValueError("compute_ellipsoidal_uncertainty_matrix requires UncertaintyModelType.ELLIPSOIDAL.")
+
+    if uncertainty_config.per_asset_radius is not None:
+        radii = np.array(
+            [max(0.0, float(uncertainty_config.per_asset_radius.get(a, 0.0))) for a in assets],
+            dtype=float,
+        )
+        return np.diag(radii**2)
+
+    if uncertainty_config.absolute_radius is not None:
+        r = max(0.0, float(uncertainty_config.absolute_radius))
+        return np.diag(np.full(n, r**2, dtype=float))
+
+    t_obs = max(observation_count if observation_count is not None else 252, 2)
+    kappa = float(uncertainty_config.confidence_level)
+    m_mat = ((kappa**2) / float(t_obs)) * np.array(cov_matrix, dtype=float)
+    m_mat = 0.5 * (m_mat + m_mat.T)
+    return m_mat
+
+
+def compute_worst_case_portfolio_return(
+    weights: np.ndarray,
+    ret_nom: np.ndarray,
+    uncertainty_config: ExpectedReturnUncertaintyConfig,
+    delta_vec: np.ndarray,
+    ellip_matrix: np.ndarray | None = None,
+) -> float:
+    """
+    Computes the exact worst-case portfolio expected return under the configured uncertainty set:
+    - NONE:        w^T mu_hat
+    - BOX:         w^T mu_hat - sum_i delta_i * |w_i|
+    - ELLIPSOIDAL: w^T mu_hat - sqrt(w^T M w)
+    """
+    nom = float(weights @ ret_nom)
+    if uncertainty_config.model == UncertaintyModelType.NONE:
+        return nom
+    if uncertainty_config.model == UncertaintyModelType.BOX:
+        return float(nom - np.sum(delta_vec * np.abs(weights)))
+    if uncertainty_config.model == UncertaintyModelType.ELLIPSOIDAL:
+        if ellip_matrix is None:
+            raise ValueError("ellip_matrix is required for ELLIPSOIDAL worst-case return calculation.")
+        quad = max(float(weights.T @ ellip_matrix @ weights), 0.0)
+        return float(nom - math.sqrt(quad))
+    raise ValueError(f"Unsupported uncertainty model '{uncertainty_config.model}'.")
+
+
+def compute_worst_case_return_vector(
+    weights: np.ndarray,
+    ret_nom: np.ndarray,
+    uncertainty_config: ExpectedReturnUncertaintyConfig,
+    delta_vec: np.ndarray,
+    ellip_matrix: np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    Computes the asset-level worst-case expected-return vector mu_wc corresponding to the
+    optimized portfolio weights w*, such that w*^T mu_wc equals the worst-case portfolio return:
+    - NONE:        mu_hat
+    - BOX:         mu_hat_i - sign_nz(w*_i) * delta_i  (equals mu_hat - delta for w* >= 0)
+    - ELLIPSOIDAL: mu_hat - (M w*) / sqrt(w*^T M w*)  (mu_hat when w*^T M w* <= 1e-24)
+    """
+    if uncertainty_config.model == UncertaintyModelType.NONE:
+        return ret_nom.copy()
+    if uncertainty_config.model == UncertaintyModelType.BOX:
+        signs = np.where(weights < 0.0, -1.0, 1.0)
+        return ret_nom - signs * delta_vec
+    if uncertainty_config.model == UncertaintyModelType.ELLIPSOIDAL:
+        if ellip_matrix is None:
+            raise ValueError("ellip_matrix is required for ELLIPSOIDAL worst-case return vector.")
+        mw = ellip_matrix @ weights
+        quad = float(weights.T @ mw)
+        if quad <= 1e-24:
+            return ret_nom.copy()
+        return ret_nom - (mw / math.sqrt(quad))
+    raise ValueError(f"Unsupported uncertainty model '{uncertainty_config.model}'.")
+
+
+def _build_scipy_constraints(n: int, constraints: InvestmentConstraints) -> list[dict[str, Any]]:
+    """Builds budget equality and optional gross-exposure inequality constraints for SLSQP."""
+    target_total = float(constraints.target_total_weight)
+    scipy_constraints: list[dict[str, Any]] = [
+        {
+            "type": "eq",
+            "fun": lambda w: float(np.sum(w) - target_total),
+            "jac": lambda w: np.ones(n, dtype=float),
+        }
+    ]
+    if constraints.allow_short and constraints.max_gross_exposure is not None:
+        max_gross = float(constraints.max_gross_exposure)
+        scipy_constraints.append(
+            {
+                "type": "ineq",
+                "fun": lambda w: float(max_gross - np.sum(np.abs(w))),
+            }
+        )
+    return scipy_constraints
+
+
 def compute_portfolio_diagnostics(
     w_base: np.ndarray,
     w_robust: np.ndarray,
@@ -487,12 +603,23 @@ def optimize_robust_portfolio(
         annualized=annualized,
         periods_per_year=periods_per_year,
     )
-    uncertainty_applied = (
-        uncertainty_config.model != UncertaintyModelType.NONE and float(np.sum(delta_vec)) > 0.0
-    )
+    ellip_matrix: np.ndarray | None = None
+    if uncertainty_config.model == UncertaintyModelType.ELLIPSOIDAL:
+        ellip_matrix = compute_ellipsoidal_uncertainty_matrix(
+            assets=clean_assets,
+            cov_matrix=cov_shrunk,
+            uncertainty_config=uncertainty_config,
+            observation_count=observation_count,
+        )
+        uncertainty_applied = bool(np.any(np.diag(ellip_matrix) > 0.0))
+    else:
+        uncertainty_applied = (
+            uncertainty_config.model != UncertaintyModelType.NONE and float(np.sum(delta_vec)) > 0.0
+        )
 
-    # Compute worst-case returns for long-only positions: mu_eff = mu_nom - delta
-    # For long-only portfolios (or when weights are non-negative), worst case is directly mu_nom - delta
+    # Marginal worst-case return vector (mu_hat - delta_i for display/diagnostics).
+    # For BOX optimization, worst-case linear return is w^T (mu_hat - delta) when w >= 0.
+    # For ELLIPSOIDAL optimization, the solver optimizes the exact SOCP penalty -sqrt(w^T M w).
     ret_worst = ret_nom - delta_vec
 
     # 5. Solve Robust Optimization Problem
@@ -502,7 +629,7 @@ def optimize_robust_portfolio(
             assets=clean_assets,
             cov_matrix=cov_shrunk,
             constraints=constraints,
-            expected_returns=ret_worst,
+            expected_returns=ret_nom if ellip_matrix is not None else ret_worst,
             annualized=annualized,
             periods_per_year=periods_per_year,
             risk_free_rate=risk_free_rate,
@@ -511,33 +638,64 @@ def optimize_robust_portfolio(
             max_iterations=max_iterations,
         )
     elif objective == RobustObjective.MAX_SHARPE:
-        # Robust max Sharpe maximizes worst-case Sharpe under shrunk covariance
-        robust_res = optimize_maximum_sharpe(
-            assets=clean_assets,
-            expected_returns=ret_worst,
-            cov_matrix=cov_shrunk,
-            constraints=constraints,
-            risk_free_rate=risk_free_rate,
-            annualized=annualized,
-            periods_per_year=periods_per_year,
-            observation_count=observation_count,
-            tolerance=tolerance,
-            max_iterations=max_iterations,
-        )
+        if ellip_matrix is not None and uncertainty_applied:
+            robust_res = _solve_ellipsoidal_max_sharpe(
+                assets=clean_assets,
+                ret_vec=ret_nom,
+                cov_arr=cov_shrunk,
+                ellip_matrix=ellip_matrix,
+                constraints=constraints,
+                risk_free_rate=risk_free_rate,
+                annualized=annualized,
+                periods_per_year=periods_per_year,
+                observation_count=observation_count,
+                tolerance=tolerance,
+                max_iterations=max_iterations,
+            )
+        else:
+            # Box max Sharpe maximizes worst-case Sharpe under shrunk covariance
+            robust_res = optimize_maximum_sharpe(
+                assets=clean_assets,
+                expected_returns=ret_worst,
+                cov_matrix=cov_shrunk,
+                constraints=constraints,
+                risk_free_rate=risk_free_rate,
+                annualized=annualized,
+                periods_per_year=periods_per_year,
+                observation_count=observation_count,
+                tolerance=tolerance,
+                max_iterations=max_iterations,
+            )
     elif objective == RobustObjective.MEAN_VARIANCE_UTILITY:
-        robust_res = _solve_mean_variance_utility(
-            assets=clean_assets,
-            ret_vec=ret_worst,
-            cov_arr=cov_shrunk,
-            constraints=constraints,
-            risk_aversion=risk_aversion,
-            risk_free_rate=risk_free_rate,
-            annualized=annualized,
-            periods_per_year=periods_per_year,
-            observation_count=observation_count,
-            tolerance=tolerance,
-            max_iterations=max_iterations,
-        )
+        if ellip_matrix is not None and uncertainty_applied:
+            robust_res = _solve_ellipsoidal_mean_variance_utility(
+                assets=clean_assets,
+                ret_vec=ret_nom,
+                cov_arr=cov_shrunk,
+                ellip_matrix=ellip_matrix,
+                constraints=constraints,
+                risk_aversion=risk_aversion,
+                risk_free_rate=risk_free_rate,
+                annualized=annualized,
+                periods_per_year=periods_per_year,
+                observation_count=observation_count,
+                tolerance=tolerance,
+                max_iterations=max_iterations,
+            )
+        else:
+            robust_res = _solve_mean_variance_utility(
+                assets=clean_assets,
+                ret_vec=ret_worst,
+                cov_arr=cov_shrunk,
+                constraints=constraints,
+                risk_aversion=risk_aversion,
+                risk_free_rate=risk_free_rate,
+                annualized=annualized,
+                periods_per_year=periods_per_year,
+                observation_count=observation_count,
+                tolerance=tolerance,
+                max_iterations=max_iterations,
+            )
 
     # 6. Extract Weights and Compute Comparative Diagnostics
     w_base_arr = np.array([baseline_res.weights.get(a, 0.0) for a in clean_assets], dtype=float)
@@ -549,8 +707,26 @@ def optimize_robust_portfolio(
 
     # Nominal expected return under robust weights: w_robust @ ret_nom
     nom_exp_ret = float(w_robust_arr @ ret_nom)
-    # Worst-case expected return under robust weights: w_robust @ ret_worst
-    worst_exp_ret = float(w_robust_arr @ ret_worst)
+    # Exact worst-case expected return and corresponding asset-level vector
+    if robust_res.is_feasible:
+        worst_exp_ret = compute_worst_case_portfolio_return(
+            weights=w_robust_arr,
+            ret_nom=ret_nom,
+            uncertainty_config=uncertainty_config,
+            delta_vec=delta_vec,
+            ellip_matrix=ellip_matrix,
+        )
+        wc_ret_vec = compute_worst_case_return_vector(
+            weights=w_robust_arr,
+            ret_nom=ret_nom,
+            uncertainty_config=uncertainty_config,
+            delta_vec=delta_vec,
+            ellip_matrix=ellip_matrix,
+        )
+    else:
+        worst_exp_ret = 0.0
+        wc_ret_vec = ret_worst.copy()
+
     # Nominal volatility (using sample covariance)
     nom_vol = portfolio_volatility(w_robust_arr, cov_sample)
     # Shrunk volatility (using regularized covariance)
@@ -575,7 +751,7 @@ def optimize_robust_portfolio(
         nominal_volatility_robust=nom_vol,
         shrunk_volatility_robust=shrunk_vol,
         shrunk_covariance_matrix=cov_shrunk.tolist(),
-        worst_case_return_vector={clean_assets[i]: float(ret_worst[i]) for i in range(n)},
+        worst_case_return_vector={clean_assets[i]: float(wc_ret_vec[i]) for i in range(n)},
         uncertainty_radius_vector={clean_assets[i]: float(delta_vec[i]) for i in range(n)},
         uncertainty_applied=uncertainty_applied,
         shrinkage_applied=shrinkage_applied,
@@ -651,13 +827,7 @@ def _solve_mean_variance_utility(
         return gamma * (cov_arr @ w) - ret_vec
 
     scipy_bounds = [(float(lower_bounds[i]), float(upper_bounds[i])) for i in range(n)]
-    scipy_constraints: list[dict[str, Any]] = [
-        {
-            "type": "eq",
-            "fun": lambda w: float(np.sum(w) - target_total),
-            "jac": lambda w: np.ones(n, dtype=float),
-        }
-    ]
+    scipy_constraints = _build_scipy_constraints(n, constraints)
 
     res = minimize(
         fun=objective_fn,
@@ -722,6 +892,404 @@ def _solve_mean_variance_utility(
         solver_message=res.message if is_feasible else "Solver converged but violated constraints.",
         converged=bool(res.success and is_feasible),
         objective_value=float(exp_ret - 0.5 * gamma * var_val),
+        iterations=int(res.nit) if hasattr(res, "nit") else None,
+        annualized=annualized,
+        periods_per_year=periods_per_year,
+        risk_free_rate=risk_free_rate,
+        observation_count=observation_count,
+    )
+
+
+def _solve_ellipsoidal_mean_variance_utility(
+    assets: Sequence[str],
+    ret_vec: np.ndarray,
+    cov_arr: np.ndarray,
+    ellip_matrix: np.ndarray,
+    constraints: InvestmentConstraints,
+    risk_aversion: float = 2.5,
+    risk_free_rate: float = 0.0,
+    annualized: bool = True,
+    periods_per_year: int = 252,
+    observation_count: int | None = None,
+    tolerance: float = 1e-7,
+    max_iterations: int = 500,
+) -> OptimizationResult:
+    """
+    Solves Ellipsoidal Robust Mean-Variance Utility Optimization:
+        max_w  (w^T mu_hat - sqrt(w^T M w)) - (gamma / 2) * w^T Sigma w
+    """
+    clean_assets = list(assets)
+    n = len(clean_assets)
+    gamma = max(float(risk_aversion), 1e-4)
+    target_total = float(constraints.target_total_weight)
+    eps = 1e-16
+
+    feas_report = check_constraint_feasibility(clean_assets, constraints)
+    if not feas_report.is_feasible:
+        return OptimizationResult(
+            objective=RobustObjective.MEAN_VARIANCE_UTILITY.value,
+            assets=clean_assets,
+            weights={},
+            expected_return=0.0,
+            variance=0.0,
+            volatility=0.0,
+            sharpe_ratio=None,
+            total_weight=0.0,
+            gross_exposure=0.0,
+            is_feasible=False,
+            constraint_violations=feas_report.messages,
+            solver_name="SciPy SLSQP (Ellipsoidal)",
+            solver_status=OptimizationStatus.INFEASIBLE,
+            solver_message="Pre-optimization feasibility check failed: constraints are contradictory.",
+            converged=False,
+            objective_value=None,
+            iterations=0,
+            annualized=annualized,
+            periods_per_year=periods_per_year,
+            risk_free_rate=risk_free_rate,
+            observation_count=observation_count,
+            warnings=feas_report.messages,
+        )
+
+    resolved_bounds = resolve_asset_bounds(clean_assets, constraints)
+    lower_bounds = np.array([resolved_bounds[a].lower for a in clean_assets], dtype=float)
+    upper_bounds = np.array([resolved_bounds[a].upper for a in clean_assets], dtype=float)
+    w0 = _find_feasible_starting_point(lower_bounds, upper_bounds, target_total)
+
+    def objective_fn(w: np.ndarray) -> float:
+        var = float(w.T @ cov_arr @ w)
+        ret = float(w @ ret_vec)
+        penalty = math.sqrt(max(float(w.T @ ellip_matrix @ w), 0.0) + eps)
+        return float(0.5 * gamma * var - ret + penalty)
+
+    def gradient_fn(w: np.ndarray) -> np.ndarray:
+        mw = ellip_matrix @ w
+        denom = math.sqrt(max(float(w.T @ mw), 0.0) + eps)
+        return gamma * (cov_arr @ w) - ret_vec + (mw / denom)
+
+    scipy_bounds = [(float(lower_bounds[i]), float(upper_bounds[i])) for i in range(n)]
+    scipy_constraints = _build_scipy_constraints(n, constraints)
+
+    res = minimize(
+        fun=objective_fn,
+        x0=w0,
+        jac=gradient_fn,
+        method="SLSQP",
+        bounds=scipy_bounds,
+        constraints=scipy_constraints,
+        options={"ftol": tolerance, "maxiter": max_iterations, "disp": False},
+    )
+
+    if not res.success:
+        return OptimizationResult(
+            objective=RobustObjective.MEAN_VARIANCE_UTILITY.value,
+            assets=clean_assets,
+            weights={},
+            expected_return=0.0,
+            variance=0.0,
+            volatility=0.0,
+            sharpe_ratio=None,
+            total_weight=0.0,
+            gross_exposure=0.0,
+            is_feasible=False,
+            constraint_violations=[f"Solver terminated with failure: {res.message}"],
+            solver_name="SciPy SLSQP (Ellipsoidal)",
+            solver_status=OptimizationStatus.FAILED,
+            solver_message=f"SLSQP ellipsoidal utility optimization failed: {res.message}",
+            converged=False,
+            objective_value=float(res.fun) if np.isfinite(res.fun) else None,
+            iterations=int(res.nit) if hasattr(res, "nit") else None,
+            annualized=annualized,
+            periods_per_year=periods_per_year,
+            risk_free_rate=risk_free_rate,
+            observation_count=observation_count,
+        )
+
+    opt_weights = np.array(res.x, dtype=float)
+    weights_dict = {clean_assets[i]: float(opt_weights[i]) for i in range(n)}
+    violations = validate_weights_against_constraints(weights_dict, clean_assets, constraints)
+    is_feasible = len(violations) == 0
+
+    var_val = portfolio_variance(opt_weights, cov_arr)
+    vol_val = portfolio_volatility(opt_weights, cov_arr)
+    worst_ret = float(opt_weights @ ret_vec) - math.sqrt(max(float(opt_weights.T @ ellip_matrix @ opt_weights), 0.0))
+    if worst_ret <= risk_free_rate + 1e-8:
+        msg = (
+            f"Worst-case expected return ({worst_ret:.4f}) does not exceed the risk-free rate "
+            f"({risk_free_rate:.4f}). Cannot report a positive worst-case Sharpe ratio."
+        )
+        return OptimizationResult(
+            objective=RobustObjective.MAX_SHARPE.value,
+            assets=clean_assets,
+            weights={},
+            expected_return=0.0,
+            variance=0.0,
+            volatility=0.0,
+            sharpe_ratio=None,
+            total_weight=0.0,
+            gross_exposure=0.0,
+            is_feasible=False,
+            constraint_violations=[msg],
+            solver_name="SciPy SLSQP (Ellipsoidal)",
+            solver_status=OptimizationStatus.NON_POSITIVE_EXCESS_RETURNS,
+            solver_message=msg,
+            converged=False,
+            objective_value=None,
+            iterations=int(res.nit) if hasattr(res, "nit") else None,
+            annualized=annualized,
+            periods_per_year=periods_per_year,
+            risk_free_rate=risk_free_rate,
+            observation_count=observation_count,
+            warnings=[msg],
+        )
+    sharpe = (worst_ret - risk_free_rate) / vol_val if vol_val > 1e-8 else None
+    w_sum = summarize_weights(opt_weights)
+
+    return OptimizationResult(
+        objective=RobustObjective.MEAN_VARIANCE_UTILITY.value,
+        assets=clean_assets,
+        weights=weights_dict,
+        expected_return=worst_ret,
+        variance=var_val,
+        volatility=vol_val,
+        sharpe_ratio=sharpe,
+        total_weight=w_sum.total_weight,
+        gross_exposure=w_sum.gross_exposure,
+        is_feasible=is_feasible,
+        constraint_violations=violations,
+        solver_name="SciPy SLSQP (Ellipsoidal)",
+        solver_status=OptimizationStatus.CONVERGED if is_feasible else OptimizationStatus.INFEASIBLE,
+        solver_message=res.message if is_feasible else "Solver converged but violated constraints.",
+        converged=bool(res.success and is_feasible),
+        objective_value=float(worst_ret - 0.5 * gamma * var_val),
+        iterations=int(res.nit) if hasattr(res, "nit") else None,
+        annualized=annualized,
+        periods_per_year=periods_per_year,
+        risk_free_rate=risk_free_rate,
+        observation_count=observation_count,
+    )
+
+
+def _solve_ellipsoidal_max_sharpe(
+    assets: Sequence[str],
+    ret_vec: np.ndarray,
+    cov_arr: np.ndarray,
+    ellip_matrix: np.ndarray,
+    constraints: InvestmentConstraints,
+    risk_free_rate: float = 0.0,
+    annualized: bool = True,
+    periods_per_year: int = 252,
+    observation_count: int | None = None,
+    tolerance: float = 1e-7,
+    max_iterations: int = 500,
+) -> OptimizationResult:
+    """
+    Solves Ellipsoidal Robust Maximum Sharpe Optimization:
+        max_w  (w^T mu_hat - sqrt(w^T M w) - Rf) / sqrt(w^T Sigma w)
+    """
+    clean_assets = list(assets)
+    n = len(clean_assets)
+    target_total = float(constraints.target_total_weight)
+    eps = 1e-16
+
+    feas_report = check_constraint_feasibility(clean_assets, constraints)
+    if not feas_report.is_feasible:
+        return OptimizationResult(
+            objective=RobustObjective.MAX_SHARPE.value,
+            assets=clean_assets,
+            weights={},
+            expected_return=0.0,
+            variance=0.0,
+            volatility=0.0,
+            sharpe_ratio=None,
+            total_weight=0.0,
+            gross_exposure=0.0,
+            is_feasible=False,
+            constraint_violations=feas_report.messages,
+            solver_name="SciPy SLSQP (Ellipsoidal)",
+            solver_status=OptimizationStatus.INFEASIBLE,
+            solver_message="Pre-optimization feasibility check failed: constraints are contradictory.",
+            converged=False,
+            objective_value=None,
+            iterations=0,
+            annualized=annualized,
+            periods_per_year=periods_per_year,
+            risk_free_rate=risk_free_rate,
+            observation_count=observation_count,
+            warnings=feas_report.messages,
+        )
+
+    resolved_bounds = resolve_asset_bounds(clean_assets, constraints)
+    lower_bounds = np.array([resolved_bounds[a].lower for a in clean_assets], dtype=float)
+    upper_bounds = np.array([resolved_bounds[a].upper for a in clean_assets], dtype=float)
+    w0 = _find_feasible_starting_point(lower_bounds, upper_bounds, target_total)
+
+    def neg_worst_sharpe(w: np.ndarray) -> float:
+        var = max(float(w.T @ cov_arr @ w), eps)
+        vol = math.sqrt(var)
+        mw_quad = max(float(w.T @ ellip_matrix @ w), 0.0)
+        worst_excess = float(w @ ret_vec) - math.sqrt(mw_quad + eps) - risk_free_rate
+        return -worst_excess / vol
+
+    def neg_worst_sharpe_grad(w: np.ndarray) -> np.ndarray:
+        sw = cov_arr @ w
+        var = max(float(w.T @ sw), eps)
+        vol = math.sqrt(var)
+        mw = ellip_matrix @ w
+        ellip_norm = math.sqrt(max(float(w.T @ mw), 0.0) + eps)
+        worst_excess = float(w @ ret_vec) - ellip_norm - risk_free_rate
+        d_excess = ret_vec - (mw / ellip_norm)
+        d_vol = sw / vol
+        return -(d_excess * vol - worst_excess * d_vol) / var
+
+    scipy_bounds = [(float(lower_bounds[i]), float(upper_bounds[i])) for i in range(n)]
+    scipy_constraints = _build_scipy_constraints(n, constraints)
+
+    # First check maximum feasible worst-case excess return (and use it as a positive-excess seed)
+    def neg_wc_return(w: np.ndarray) -> float:
+        return -(float(w @ ret_vec) - math.sqrt(max(float(w.T @ ellip_matrix @ w), 0.0) + eps))
+
+    def neg_wc_return_grad(w: np.ndarray) -> np.ndarray:
+        mw = ellip_matrix @ w
+        denom = math.sqrt(max(float(w.T @ mw), 0.0) + eps)
+        return -ret_vec + (mw / denom)
+
+    max_wc_res = minimize(
+        fun=neg_wc_return,
+        x0=w0,
+        jac=neg_wc_return_grad,
+        method="SLSQP",
+        bounds=scipy_bounds,
+        constraints=scipy_constraints,
+        options={"ftol": tolerance, "maxiter": max_iterations, "disp": False},
+    )
+    if max_wc_res.success:
+        w_seed = np.array(max_wc_res.x, dtype=float)
+        max_wc_ret = float(w_seed @ ret_vec) - math.sqrt(max(float(w_seed.T @ ellip_matrix @ w_seed), 0.0))
+        if max_wc_ret <= risk_free_rate + 1e-8:
+            msg = (
+                f"Maximum feasible worst-case expected return ({max_wc_ret:.4f}) does not exceed the "
+                f"risk-free rate ({risk_free_rate:.4f}). When worst-case excess returns are non-positive, "
+                "maximizing the worst-case Sharpe ratio is economically invalid."
+            )
+            return OptimizationResult(
+                objective=RobustObjective.MAX_SHARPE.value,
+                assets=clean_assets,
+                weights={},
+                expected_return=0.0,
+                variance=0.0,
+                volatility=0.0,
+                sharpe_ratio=None,
+                total_weight=0.0,
+                gross_exposure=0.0,
+                is_feasible=False,
+                constraint_violations=[msg],
+                solver_name="SciPy SLSQP (Ellipsoidal)",
+                solver_status=OptimizationStatus.NON_POSITIVE_EXCESS_RETURNS,
+                solver_message=msg,
+                converged=False,
+                objective_value=None,
+                iterations=int(max_wc_res.nit) if hasattr(max_wc_res, "nit") else 0,
+                annualized=annualized,
+                periods_per_year=periods_per_year,
+                risk_free_rate=risk_free_rate,
+                observation_count=observation_count,
+                warnings=[msg],
+            )
+        w0 = w_seed
+
+    res = minimize(
+        fun=neg_worst_sharpe,
+        x0=w0,
+        jac=neg_worst_sharpe_grad,
+        method="SLSQP",
+        bounds=scipy_bounds,
+        constraints=scipy_constraints,
+        options={"ftol": tolerance, "maxiter": max_iterations, "disp": False},
+    )
+
+    if not res.success:
+        return OptimizationResult(
+            objective=RobustObjective.MAX_SHARPE.value,
+            assets=clean_assets,
+            weights={},
+            expected_return=0.0,
+            variance=0.0,
+            volatility=0.0,
+            sharpe_ratio=None,
+            total_weight=0.0,
+            gross_exposure=0.0,
+            is_feasible=False,
+            constraint_violations=[f"Solver terminated with failure: {res.message}"],
+            solver_name="SciPy SLSQP (Ellipsoidal)",
+            solver_status=OptimizationStatus.FAILED,
+            solver_message=f"SLSQP ellipsoidal max Sharpe optimization failed: {res.message}",
+            converged=False,
+            objective_value=None,
+            iterations=int(res.nit) if hasattr(res, "nit") else None,
+            annualized=annualized,
+            periods_per_year=periods_per_year,
+            risk_free_rate=risk_free_rate,
+            observation_count=observation_count,
+        )
+
+    opt_weights = np.array(res.x, dtype=float)
+    weights_dict = {clean_assets[i]: float(opt_weights[i]) for i in range(n)}
+    violations = validate_weights_against_constraints(weights_dict, clean_assets, constraints)
+    is_feasible = len(violations) == 0
+
+    var_val = portfolio_variance(opt_weights, cov_arr)
+    vol_val = portfolio_volatility(opt_weights, cov_arr)
+    worst_ret = float(opt_weights @ ret_vec) - math.sqrt(max(float(opt_weights.T @ ellip_matrix @ opt_weights), 0.0))
+    if worst_ret <= risk_free_rate + 1e-8:
+        msg = (
+            f"Worst-case expected return ({worst_ret:.4f}) does not exceed the risk-free rate "
+            f"({risk_free_rate:.4f}). Cannot report a positive worst-case Sharpe ratio."
+        )
+        return OptimizationResult(
+            objective=RobustObjective.MAX_SHARPE.value,
+            assets=clean_assets,
+            weights={},
+            expected_return=0.0,
+            variance=0.0,
+            volatility=0.0,
+            sharpe_ratio=None,
+            total_weight=0.0,
+            gross_exposure=0.0,
+            is_feasible=False,
+            constraint_violations=[msg],
+            solver_name="SciPy SLSQP (Ellipsoidal)",
+            solver_status=OptimizationStatus.NON_POSITIVE_EXCESS_RETURNS,
+            solver_message=msg,
+            converged=False,
+            objective_value=None,
+            iterations=int(res.nit) if hasattr(res, "nit") else None,
+            annualized=annualized,
+            periods_per_year=periods_per_year,
+            risk_free_rate=risk_free_rate,
+            observation_count=observation_count,
+            warnings=[msg],
+        )
+    sharpe = (worst_ret - risk_free_rate) / vol_val if vol_val > 1e-8 else None
+    w_sum = summarize_weights(opt_weights)
+
+    return OptimizationResult(
+        objective=RobustObjective.MAX_SHARPE.value,
+        assets=clean_assets,
+        weights=weights_dict,
+        expected_return=worst_ret,
+        variance=var_val,
+        volatility=vol_val,
+        sharpe_ratio=sharpe,
+        total_weight=w_sum.total_weight,
+        gross_exposure=w_sum.gross_exposure,
+        is_feasible=is_feasible,
+        constraint_violations=violations,
+        solver_name="SciPy SLSQP (Ellipsoidal)",
+        solver_status=OptimizationStatus.CONVERGED if is_feasible else OptimizationStatus.INFEASIBLE,
+        solver_message=res.message if is_feasible else "Solver converged but violated constraints.",
+        converged=bool(res.success and is_feasible),
+        objective_value=sharpe,
         iterations=int(res.nit) if hasattr(res, "nit") else None,
         annualized=annualized,
         periods_per_year=periods_per_year,

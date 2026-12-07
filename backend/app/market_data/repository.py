@@ -195,7 +195,11 @@ def create_dataset_with_records(
                 high=float(r["high"]) if r.get("high") is not None else None,
                 low=float(r["low"]) if r.get("low") is not None else None,
                 close=float(r["close"]),
-                adj_close=float(r["adj_close"]) if r.get("adj_close") is not None else None,
+                adj_close=(
+                    float(r["adjusted_close"])
+                    if r.get("adjusted_close") is not None
+                    else (float(r["adj_close"]) if r.get("adj_close") is not None else None)
+                ),
                 volume=float(r["volume"]) if r.get("volume") is not None else None,
             )
         )

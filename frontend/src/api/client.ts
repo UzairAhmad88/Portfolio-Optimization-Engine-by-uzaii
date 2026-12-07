@@ -186,8 +186,18 @@ async function handleBlobResponse(res: Response): Promise<Blob> {
 }
 
 function secureFetch(url: string, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers);
+
+  if (init?.body instanceof FormData) {
+    // Allow browser/runtime to generate the multipart boundary automatically
+    headers.delete('Content-Type');
+  } else if (typeof init?.body === 'string' && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
   return fetch(url, {
     ...init,
+    headers,
     credentials: 'include', // Automatically passes HttpOnly session cookies
   });
 }

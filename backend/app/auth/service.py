@@ -53,7 +53,8 @@ def register_user(session: Session, req: UserRegisterRequest) -> UserModel:
         email=norm_email,
         hashed_password=hashed_pw,
         full_name=req.full_name.strip() if req.full_name else None,
-        role=req.role,
+        # Public registration always assigns least-privilege researcher role server-side.
+        role="researcher",
         is_active=True,
     )
 
@@ -61,6 +62,36 @@ def register_user(session: Session, req: UserRegisterRequest) -> UserModel:
     session.commit()
     session.refresh(user)
     logger.info("Successfully registered user id=%s email=%s role=%s", user.id, user.email, user.role)
+    return user
+
+
+def provision_admin_user(
+    session: Session,
+    email: str,
+    password: str,
+    full_name: str | None = None,
+) -> UserModel:
+    """
+    Internal administrative provisioning workflow (not exposed to public registration).
+    """
+    norm_email = email.strip().lower()
+    stmt = select(UserModel).where(UserModel.email == norm_email)
+    existing = session.scalars(stmt).first()
+    if existing is not None:
+        raise UserAlreadyExistsError(f"An account with email '{norm_email}' is already registered.")
+
+    user = UserModel(
+        id=str(uuid4()),
+        email=norm_email,
+        hashed_password=hash_password(password),
+        full_name=full_name.strip() if full_name else None,
+        role="admin",
+        is_active=True,
+    )
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+    logger.info("Provisioned admin user id=%s email=%s", user.id, user.email)
     return user
 
 

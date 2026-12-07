@@ -359,12 +359,12 @@ def test_dataset_tenant_isolation_cross_user_rejection():
     token_b = create_access_token(subject=user_b_reg["id"], claims={"role": "researcher"})
     headers_b = {"Authorization": f"Bearer {token_b}"}
 
-    # 3. Register Admin User
-    admin_reg = client.post(
-        "/api/v1/auth/register",
-        json={"email": "admin@domain.com", "password": "AdminPass123!", "role": "admin"},
-    ).json()
-    token_admin = create_access_token(subject=admin_reg["id"], claims={"role": "admin"})
+    # 3. Provision Admin User via authorized internal provisioning workflow
+    from app.auth.service import provision_admin_user
+    with get_db_session() as session:
+        admin_user = provision_admin_user(session, "admin@domain.com", "AdminPass123!")
+        admin_id = admin_user.id
+    token_admin = create_access_token(subject=admin_id, claims={"role": "admin"})
     headers_admin = {"Authorization": f"Bearer {token_admin}"}
 
     # 4. User A uploads private dataset
@@ -525,3 +525,96 @@ def test_public_health_endpoint_remains_open():
     assert resp.headers.get("X-Frame-Options") == "DENY"
     assert resp.headers.get("X-XSS-Protection") == "1; mode=block"
     assert resp.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
+
+
+def test_public_registration_prevents_admin_privilege_escalation():
+    """P0-A: Public registration must never allow self-assigning admin role."""
+    from uuid import uuid4
+
+    suffix = uuid4().hex[:8]
+    # Missing role defaults to researcher
+    r_missing = client.post(
+        "/api/v1/auth/register",
+        json={"email": f"p0a_missing_{suffix}@domain.com", "password": "ValidPass123!"},
+    )
+    assert r_missing.status_code == 201
+    assert r_missing.json()["role"] == "researcher"
+
+    # Explicit researcher role succeeds
+    r_res = client.post(
+        "/api/v1/auth/register",
+        json={"email": f"p0a_researcher_{suffix}@domain.com", "password": "ValidPass123!", "role": "researcher"},
+    )
+    assert r_res.status_code == 201
+    assert r_res.json()["role"] == "researcher"
+
+    # Malicious admin role is rejected with 422 and no user is created
+    evil_email = f"p0a_evil_admin_{suffix}@domain.com"
+    r_admin = client.post(
+        "/api/v1/auth/register",
+        json={"email": evil_email, "password": "ValidPass123!", "role": "admin"},
+    )
+    assert r_admin.status_code == 422
+    with get_db_session() as session:
+        from sqlalchemy import select
+        assert session.scalar(select(UserModel).where(UserModel.email == evil_email)) is None
+
+    # Legitimate internal admin provisioning still works
+    from app.auth.service import provision_admin_user
+    with get_db_session() as session:
+        adm = provision_admin_user(session, f"p0a_legit_admin_{suffix}@domain.com", "AdminPass123!")
+        assert adm.role == "admin"
+
+
+def test_jwt_revocation_check_fails_closed_on_db_error(monkeypatch):
+    """P0-B: Valid tokens pass, revoked tokens fail (401), and DB lookup errors fail closed (503)."""
+    from app.auth.schemas import UserRegisterRequest
+    from app.auth.service import register_user
+    from app.db.models import RevokedTokenModel
+    from app.auth.security import decode_access_token
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    with get_db_session() as session:
+        user = register_user(
+            session,
+            UserRegisterRequest(email=f"p0b_user_{uuid4().hex[:8]}@domain.com", password="ValidPass123!"),
+        )
+        user_id = user.id
+
+    tok = create_access_token(subject=user_id)
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    # 1. Valid token accepted
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
+
+    # 2. Revocation DB lookup error must fail closed (never authenticate)
+    import app.auth.dependencies as deps
+
+    def _boom_scalar(*args, **kwargs):
+        raise RuntimeError("simulated secret_db_connection_string_leak")
+
+    from sqlalchemy.orm import Session as SASession
+    monkeypatch.setattr(SASession, "scalar", _boom_scalar)
+    r_err = client.get("/api/v1/auth/me", headers=headers)
+    assert r_err.status_code == 503
+    assert "secret_db_connection_string_leak" not in r_err.text
+    assert tok not in r_err.text
+    monkeypatch.undo()
+
+    # 3. Revoked token rejected with 401
+    jti = decode_access_token(tok)["jti"]
+    with get_db_session() as session:
+        session.add(
+            RevokedTokenModel(
+                jti=jti,
+                user_id=user_id,
+                token_type="access",
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=30),
+                revoked_at=datetime.now(timezone.utc),
+                reason="p0b_test",
+            )
+        )
+        session.commit()
+
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 401

@@ -308,3 +308,370 @@ def test_sensitivity_sweep_uncertainty_level(sample_market_data):
     assert sweep_res.parameter_name == "uncertainty_level"
     assert len(sweep_res.points) == 6
     assert all(p.is_feasible for p in sweep_res.points)
+
+
+def test_ellipsoidal_zero_uncertainty_reproduces_nominal(sample_market_data):
+    """P0-E: Ellipsoidal model with kappa=0 and no shrinkage reproduces nominal baseline."""
+    assets, expected_returns, cov_df = sample_market_data
+    constraints = InvestmentConstraints(default_min_weight=0.0, default_max_weight=1.0)
+    for obj in (RobustObjective.MEAN_VARIANCE_UTILITY, RobustObjective.MAX_SHARPE):
+        res = optimize_robust_portfolio(
+            assets=assets,
+            expected_returns=expected_returns,
+            cov_matrix=cov_df,
+            constraints=constraints,
+            objective=obj,
+            uncertainty_config=ExpectedReturnUncertaintyConfig(
+                model=UncertaintyModelType.ELLIPSOIDAL, confidence_level=0.0
+            ),
+            shrinkage_config=CovarianceShrinkageConfig(
+                target=CovarianceShrinkageTarget.NONE, intensity=0.0
+            ),
+        )
+        assert res.is_feasible
+        for a in assets:
+            assert res.robust_result.weights[a] == pytest.approx(res.baseline_result.weights[a], abs=1e-5)
+        assert res.worst_case_expected_return_robust == pytest.approx(
+            res.nominal_expected_return_robust, abs=1e-8
+        )
+
+
+def test_ellipsoidal_differs_from_box_and_matches_analytical_2asset():
+    """
+    P0-E: Analytical 2-asset verification of Ellipsoidal vs Box uncertainty.
+    With uniform absolute_radius r=0.05 on long-only simplex (w1+w2=1):
+    - BOX worst-case return is w^T mu - r*(w1+w2) = w^T mu - r (invariant to diversification).
+    - ELLIPSOIDAL worst-case return is w^T mu - r*sqrt(w1^2+w2^2) (rewards diversification).
+    """
+    import math
+
+    assets = ["A", "B"]
+    mu = pd.Series([0.14, 0.10], index=assets)
+    cov = pd.DataFrame([[0.04, 0.0], [0.0, 0.04]], index=assets, columns=assets)
+    constraints = InvestmentConstraints(default_min_weight=0.0, default_max_weight=1.0)
+    shrink_none = CovarianceShrinkageConfig(target=CovarianceShrinkageTarget.NONE, intensity=0.0)
+
+    res_box = optimize_robust_portfolio(
+        assets=assets,
+        expected_returns=mu,
+        cov_matrix=cov,
+        constraints=constraints,
+        objective=RobustObjective.MEAN_VARIANCE_UTILITY,
+        risk_aversion=2.5,
+        uncertainty_config=ExpectedReturnUncertaintyConfig(
+            model=UncertaintyModelType.BOX, absolute_radius=0.05
+        ),
+        shrinkage_config=shrink_none,
+    )
+    res_ellip = optimize_robust_portfolio(
+        assets=assets,
+        expected_returns=mu,
+        cov_matrix=cov,
+        constraints=constraints,
+        objective=RobustObjective.MEAN_VARIANCE_UTILITY,
+        risk_aversion=2.5,
+        uncertainty_config=ExpectedReturnUncertaintyConfig(
+            model=UncertaintyModelType.ELLIPSOIDAL, absolute_radius=0.05
+        ),
+        shrinkage_config=shrink_none,
+    )
+
+    assert res_box.is_feasible and res_ellip.is_feasible
+    w_box = np.array([res_box.robust_result.weights["A"], res_box.robust_result.weights["B"]])
+    w_ellip = np.array([res_ellip.robust_result.weights["A"], res_ellip.robust_result.weights["B"]])
+
+    # BOX with uniform radius on simplex equals baseline weights; ELLIPSOIDAL diversifies further toward 50/50
+    assert not np.allclose(w_box, w_ellip, atol=1e-3)
+    assert abs(w_ellip[0] - 0.5) < abs(w_box[0] - 0.5)
+
+    # Verify exact analytical ellipsoidal worst-case return formula: w^T mu - 0.05 * ||w||_2
+    expected_worst = float(w_ellip @ mu.to_numpy()) - 0.05 * math.sqrt(float(np.sum(w_ellip**2)))
+    assert res_ellip.worst_case_expected_return_robust == pytest.approx(expected_worst, abs=1e-8)
+
+    # Verify optimality against dense 1D grid over w_A in [0, 1]
+    grid_w1 = np.linspace(0.0, 1.0, 2001)
+    mu_arr = mu.to_numpy()
+    cov_arr = cov.to_numpy()
+    best_grid_obj = -1e9
+    for w1 in grid_w1:
+        w = np.array([w1, 1.0 - w1])
+        obj = float(w @ mu_arr) - 0.05 * math.sqrt(float(np.sum(w**2))) - 0.5 * 2.5 * float(w @ cov_arr @ w)
+        if obj > best_grid_obj:
+            best_grid_obj = obj
+    assert res_ellip.robust_result.objective_value == pytest.approx(best_grid_obj, abs=1e-5)
+
+
+def test_ellipsoidal_worst_case_monotonicity_and_max_sharpe(sample_market_data):
+    """P0-E: Increasing kappa never improves worst-case objective and satisfies ellipsoidal bound."""
+    import math
+
+    assets, expected_returns, cov_df = sample_market_data
+    constraints = InvestmentConstraints(default_min_weight=0.0, default_max_weight=1.0)
+    shrink = CovarianceShrinkageConfig(target=CovarianceShrinkageTarget.DIAGONAL, intensity=0.2)
+
+    worst_sharpes = []
+    worst_rets = []
+    for k in (0.0, 0.5, 1.0, 2.0):
+        res = optimize_robust_portfolio(
+            assets=assets,
+            expected_returns=expected_returns,
+            cov_matrix=cov_df,
+            constraints=constraints,
+            objective=RobustObjective.MAX_SHARPE,
+            uncertainty_config=ExpectedReturnUncertaintyConfig(
+                model=UncertaintyModelType.ELLIPSOIDAL, confidence_level=k
+            ),
+            shrinkage_config=shrink,
+            observation_count=252,
+        )
+        assert res.is_feasible
+        w = np.array([res.robust_result.weights[a] for a in assets])
+        cov_s = np.array(res.shrunk_covariance_matrix)
+        m_mat = ((k**2) / 252.0) * cov_s
+        expected_worst = float(w @ expected_returns.to_numpy()) - math.sqrt(max(float(w @ m_mat @ w), 0.0))
+        assert res.worst_case_expected_return_robust == pytest.approx(expected_worst, abs=1e-8)
+        worst_rets.append(res.worst_case_expected_return_robust)
+        worst_sharpes.append(res.robust_result.sharpe_ratio)
+
+    assert all(worst_sharpes[i] >= worst_sharpes[i + 1] - 1e-6 for i in range(len(worst_sharpes) - 1))
+
+
+def test_gross_exposure_enforced_in_box_and_ellipsoidal_with_shorting():
+    """Phase 8.1.2 (1): Enforce max_gross_exposure <= 1.5 during optimization in BOX and ELLIPSOIDAL."""
+    rng = np.random.default_rng(7)
+    a_mat = rng.normal(size=(4, 4))
+    cov = (a_mat @ a_mat.T) / 4.0 * 0.04
+    mu = np.array([0.14, 0.11, 0.09, 0.07])
+    assets = ["A", "B", "C", "D"]
+    shrink = CovarianceShrinkageConfig(target=CovarianceShrinkageTarget.NONE, intensity=0.0)
+    c_short = InvestmentConstraints(
+        default_min_weight=-0.5,
+        default_max_weight=1.0,
+        target_total_weight=1.0,
+        allow_short=True,
+        max_gross_exposure=1.5,
+    )
+
+    for model in (UncertaintyModelType.BOX, UncertaintyModelType.ELLIPSOIDAL):
+        for obj in (RobustObjective.MEAN_VARIANCE_UTILITY, RobustObjective.MAX_SHARPE):
+            res = optimize_robust_portfolio(
+                assets=assets,
+                expected_returns=mu,
+                cov_matrix=cov,
+                constraints=c_short,
+                objective=obj,
+                uncertainty_config=ExpectedReturnUncertaintyConfig(model=model, confidence_level=1.0),
+                shrinkage_config=shrink,
+                observation_count=100,
+            )
+            assert res.is_feasible, f"{model.value} {obj.value} failed: {res.robust_result.constraint_violations}"
+            w = np.array([res.robust_result.weights[a] for a in assets])
+            assert float(np.sum(np.abs(w))) <= 1.5 + 1e-6
+            assert float(np.sum(w)) == pytest.approx(1.0, abs=1e-6)
+            wc_vec = np.array([res.worst_case_return_vector[a] for a in assets])
+            assert float(w @ wc_vec) == pytest.approx(res.worst_case_expected_return_robust, abs=1e-8)
+
+    # Infeasible gross exposure < target_total_weight raises ConstraintInfeasibleError
+    from app.quant.constraints import ConstraintInfeasibleError
+    with pytest.raises(ConstraintInfeasibleError):
+        InvestmentConstraints(
+            default_min_weight=-0.5,
+            default_max_weight=1.0,
+            target_total_weight=1.0,
+            allow_short=True,
+            max_gross_exposure=0.5,
+        )
+
+    # Contradictory asset bounds (4 * 0.35 = 1.4 > 1.0) report INFEASIBLE
+    c_infeas = InvestmentConstraints(
+        default_min_weight=0.35,
+        default_max_weight=1.0,
+        target_total_weight=1.0,
+    )
+    res_infeas = optimize_robust_portfolio(
+        assets=assets,
+        expected_returns=mu,
+        cov_matrix=cov,
+        constraints=c_infeas,
+        objective=RobustObjective.MEAN_VARIANCE_UTILITY,
+        uncertainty_config=ExpectedReturnUncertaintyConfig(model=UncertaintyModelType.ELLIPSOIDAL, confidence_level=1.0),
+        shrinkage_config=shrink,
+    )
+    assert not res_infeas.is_feasible
+
+
+def test_ellipsoidal_max_sharpe_non_positive_worst_case_excess_return():
+    """Phase 8.1.2 (2): Non-positive worst-case excess return returns NON_POSITIVE_EXCESS_RETURNS."""
+    import math
+    from app.quant.optimization import OptimizationStatus
+
+    assets = ["A", "B"]
+    mu = pd.Series([0.10, 0.10], index=assets)
+    cov = pd.DataFrame([[0.04, 0.0], [0.0, 0.04]], index=assets, columns=assets)
+    constraints = InvestmentConstraints(default_min_weight=0.0, default_max_weight=1.0)
+    shrink = CovarianceShrinkageConfig(target=CovarianceShrinkageTarget.NONE, intensity=0.0)
+    unc = ExpectedReturnUncertaintyConfig(model=UncertaintyModelType.ELLIPSOIDAL, absolute_radius=0.05)
+
+    # Max feasible worst-case return on [0,1] simplex with equal mu=0.10, r=0.05 is 0.10 - 0.05/sqrt(2)
+    max_wc = 0.10 - 0.05 / math.sqrt(2.0)
+
+    # 1. Above risk-free rate -> CONVERGED with positive Sharpe
+    res_pos = optimize_robust_portfolio(
+        assets=assets,
+        expected_returns=mu,
+        cov_matrix=cov,
+        constraints=constraints,
+        objective=RobustObjective.MAX_SHARPE,
+        uncertainty_config=unc,
+        shrinkage_config=shrink,
+        risk_free_rate=max_wc - 0.02,
+    )
+    assert res_pos.is_feasible
+    assert res_pos.robust_result.solver_status == OptimizationStatus.CONVERGED
+    assert res_pos.robust_result.sharpe_ratio is not None and res_pos.robust_result.sharpe_ratio > 0.0
+
+    # 2. Equal to risk-free rate -> NON_POSITIVE_EXCESS_RETURNS
+    res_eq = optimize_robust_portfolio(
+        assets=assets,
+        expected_returns=mu,
+        cov_matrix=cov,
+        constraints=constraints,
+        objective=RobustObjective.MAX_SHARPE,
+        uncertainty_config=unc,
+        shrinkage_config=shrink,
+        risk_free_rate=max_wc,
+    )
+    assert not res_eq.is_feasible
+    assert not res_eq.robust_result.converged
+    assert res_eq.robust_result.solver_status == OptimizationStatus.NON_POSITIVE_EXCESS_RETURNS
+    assert res_eq.robust_result.sharpe_ratio is None
+    assert res_eq.robust_result.weights == {}
+
+    # 3. Below risk-free rate -> NON_POSITIVE_EXCESS_RETURNS
+    res_neg = optimize_robust_portfolio(
+        assets=assets,
+        expected_returns=mu,
+        cov_matrix=cov,
+        constraints=constraints,
+        objective=RobustObjective.MAX_SHARPE,
+        uncertainty_config=unc,
+        shrinkage_config=shrink,
+        risk_free_rate=max_wc + 0.05,
+    )
+    assert not res_neg.is_feasible
+    assert not res_neg.robust_result.converged
+    assert res_neg.robust_result.solver_status == OptimizationStatus.NON_POSITIVE_EXCESS_RETURNS
+    assert res_neg.robust_result.sharpe_ratio is None
+
+
+def test_worst_case_return_vector_consistency_and_edge_cases(sample_market_data):
+    """Phase 8.1.2 (3): w^T @ worst_case_return_vector == worst_case_expected_return_robust across modes."""
+    from app.quant.robust_optimization import (
+        compute_ellipsoidal_uncertainty_matrix,
+        compute_worst_case_return_vector,
+    )
+
+    assets, expected_returns, cov_df = sample_market_data
+    constraints = InvestmentConstraints(default_min_weight=0.0, default_max_weight=1.0)
+    shrink = CovarianceShrinkageConfig(target=CovarianceShrinkageTarget.DIAGONAL, intensity=0.2)
+
+    # 1. BOX & ELLIPSOIDAL consistency (non-diagonal cov_df)
+    for model in (UncertaintyModelType.BOX, UncertaintyModelType.ELLIPSOIDAL):
+        res = optimize_robust_portfolio(
+            assets=assets,
+            expected_returns=expected_returns,
+            cov_matrix=cov_df,
+            constraints=constraints,
+            objective=RobustObjective.MEAN_VARIANCE_UTILITY,
+            uncertainty_config=ExpectedReturnUncertaintyConfig(model=model, confidence_level=1.5),
+            shrinkage_config=shrink,
+            observation_count=120,
+        )
+        assert res.is_feasible
+        w = np.array([res.robust_result.weights[a] for a in assets])
+        wc_vec = np.array([res.worst_case_return_vector[a] for a in assets])
+        assert float(w @ wc_vec) == pytest.approx(res.worst_case_expected_return_robust, abs=1e-10)
+
+        if model == UncertaintyModelType.ELLIPSOIDAL:
+            cov_s = np.array(res.shrunk_covariance_matrix)
+            m_mat = compute_ellipsoidal_uncertainty_matrix(
+                assets, cov_s, ExpectedReturnUncertaintyConfig(model=model, confidence_level=1.5), 120
+            )
+            diff = wc_vec - expected_returns.to_numpy()
+            assert float(diff.T @ np.linalg.solve(m_mat, diff)) == pytest.approx(1.0, abs=1e-8)
+
+    # 2. Zero uncertainty -> wc_vec == nominal mu
+    res_zero = optimize_robust_portfolio(
+        assets=assets,
+        expected_returns=expected_returns,
+        cov_matrix=cov_df,
+        constraints=constraints,
+        objective=RobustObjective.MEAN_VARIANCE_UTILITY,
+        uncertainty_config=ExpectedReturnUncertaintyConfig(
+            model=UncertaintyModelType.ELLIPSOIDAL, confidence_level=0.0
+        ),
+        shrinkage_config=shrink,
+    )
+    for a in assets:
+        assert res_zero.worst_case_return_vector[a] == pytest.approx(float(expected_returns[a]), abs=1e-10)
+
+    # 3. Zero portfolio exposure edge case -> no division by zero
+    m_mat = compute_ellipsoidal_uncertainty_matrix(
+        assets,
+        cov_df.to_numpy(),
+        ExpectedReturnUncertaintyConfig(model=UncertaintyModelType.ELLIPSOIDAL, confidence_level=1.0),
+        120,
+    )
+    wc_zero_w = compute_worst_case_return_vector(
+        weights=np.zeros(len(assets)),
+        ret_nom=expected_returns.to_numpy(),
+        uncertainty_config=ExpectedReturnUncertaintyConfig(
+            model=UncertaintyModelType.ELLIPSOIDAL, confidence_level=1.0
+        ),
+        delta_vec=np.zeros(len(assets)),
+        ellip_matrix=m_mat,
+    )
+    assert np.allclose(wc_zero_w, expected_returns.to_numpy(), atol=1e-12)
+
+
+def test_ellipsoidal_4asset_nondiagonal_and_near_singular_covariance():
+    """Phase 8.1.2 (4): 4-asset non-diagonal numerical minimization & near-singular covariance stability."""
+    from scipy.optimize import minimize as sp_minimize
+    from app.quant.robust_optimization import compute_ellipsoidal_uncertainty_matrix
+
+    rng = np.random.default_rng(7)
+    a_mat = rng.normal(size=(4, 4))
+    cov = (a_mat @ a_mat.T) / 4.0 * 0.04
+    mu = np.array([0.14, 0.11, 0.09, 0.07])
+    assets = ["A", "B", "C", "D"]
+    c = InvestmentConstraints(default_min_weight=0.0, default_max_weight=1.0)
+    sh = CovarianceShrinkageConfig(target=CovarianceShrinkageTarget.NONE, intensity=0.0)
+    unc = ExpectedReturnUncertaintyConfig(model=UncertaintyModelType.ELLIPSOIDAL, confidence_level=1.5)
+
+    res = optimize_robust_portfolio(assets, mu, cov, c, RobustObjective.MEAN_VARIANCE_UTILITY, unc, sh, observation_count=100)
+    assert res.is_feasible
+    w = np.array([res.robust_result.weights[a] for a in assets])
+    m_mat = compute_ellipsoidal_uncertainty_matrix(assets, cov, unc, 100)
+    m_inv = np.linalg.inv(m_mat)
+    num_wc = sp_minimize(
+        lambda m: float(w @ m),
+        x0=mu,
+        constraints=[{"type": "ineq", "fun": lambda m: 1.0 - float((m - mu).T @ m_inv @ (m - mu))}],
+    )
+    assert num_wc.success
+    assert res.worst_case_expected_return_robust == pytest.approx(float(num_wc.fun), abs=1e-7)
+
+    # Near-singular covariance (rho = 0.9999)
+    cov_sing = np.array([[0.04, 0.039996, 0.01], [0.039996, 0.04, 0.01], [0.01, 0.01, 0.03]])
+    res_sing = optimize_robust_portfolio(
+        ["X", "Y", "Z"],
+        [0.12, 0.11, 0.08],
+        cov_sing,
+        c,
+        RobustObjective.MAX_SHARPE,
+        ExpectedReturnUncertaintyConfig(model=UncertaintyModelType.ELLIPSOIDAL, confidence_level=1.0),
+        sh,
+        observation_count=252,
+    )
+    assert res_sing.is_feasible
+    assert float(sum(res_sing.robust_result.weights.values())) == pytest.approx(1.0, abs=1e-6)
