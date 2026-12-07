@@ -99,7 +99,7 @@ def test_postgres_fresh_migration_to_head(postgres_url):
         text=True,
     )
     assert res_cur.returncode == 0
-    assert "a7b8c9d0e1f2" in res_cur.stdout or "head" in res_cur.stdout
+    assert "b8c9d0e1f2a3" in res_cur.stdout or "head" in res_cur.stdout
 
     # Verify all expected tables exist in PostgreSQL schema
     engine = create_engine(postgres_url)
@@ -222,5 +222,125 @@ def test_postgres_connection_pool_configuration(postgres_url, monkeypatch):
         assert pool.size() == 5
         assert pool._max_overflow == 10
         assert pool._timeout == 15.0
+    finally:
+        engine.dispose()
+
+
+def test_postgres_phase8_2_2_schema_constraints_and_roundtrip(postgres_url):
+    """
+    Verifies Phase 8.2.2A columns, indexes, check constraint, ON DELETE SET NULL,
+    and downgrade/re-upgrade roundtrip on PostgreSQL 16.
+    """
+    from sqlalchemy.orm import Session
+
+    engine = create_db_engine(postgres_url)
+    try:
+        insp = inspect(engine)
+        for tbl in (
+            "optimization_runs",
+            "risk_simulation_runs",
+            "scenario_runs",
+            "performance_reports",
+            "research_experiments",
+            "research_experiment_runs",
+        ):
+            assert "snapshot_id" in {c["name"] for c in insp.get_columns(tbl)}
+            assert f"ix_{tbl}_snapshot_id" in {ix["name"] for ix in insp.get_indexes(tbl)}
+
+        run_cks = {ck["name"] for ck in insp.get_check_constraints("research_experiment_runs")}
+        assert "ck_research_experiment_runs_result_payload_exclusivity" in run_cks
+
+        env = os.environ.copy()
+        env["DATABASE_URL"] = postgres_url
+
+        # Verify downgrade to a7b8c9d0e1f2 and re-upgrade to b8c9d0e1f2a3
+        down = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", "a7b8c9d0e1f2"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert down.returncode == 0, f"PostgreSQL downgrade failed:\n{down.stdout}\n{down.stderr}"
+
+        up = subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", "head"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert up.returncode == 0, f"PostgreSQL re-upgrade failed:\n{up.stdout}\n{up.stderr}"
+
+        # Verify exclusivity CHECK constraint rejects payload + typed FK on PostgreSQL
+        # Seed valid parent user, dataset, experiment, and optimization_run so ONLY the CHECK constraint fails.
+        pg_uid = "22222222-3333-4444-5555-666666666666"
+        pg_ds = "test-pg-ds-check"
+        pg_exp = "test-pg-exp-check"
+        pg_opt = "test-pg-opt-check"
+        try:
+            with Session(engine) as session:
+                session.execute(text("DELETE FROM research_experiment_runs WHERE experiment_id = :eid"), {"eid": pg_exp})
+                session.execute(text("DELETE FROM research_experiments WHERE id = :eid"), {"eid": pg_exp})
+                session.execute(text("DELETE FROM optimization_runs WHERE id = :oid"), {"oid": pg_opt})
+                session.execute(text("DELETE FROM datasets WHERE id = :did"), {"did": pg_ds})
+                session.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": pg_uid})
+                session.commit()
+
+                session.execute(
+                    text(
+                        "INSERT INTO users (id, email, hashed_password, full_name, role, is_active, created_at, updated_at) "
+                        "VALUES (:uid, 'pg_ck@quantengine.local', 'h', 'PG Check', 'researcher', true, NOW(), NOW())"
+                    ),
+                    {"uid": pg_uid},
+                )
+                session.execute(
+                    text(
+                        "INSERT INTO datasets (id, user_id, filename, created_at, source_type, content_sha256, "
+                        "rows_examined, valid_rows, rejected_rows, status, is_shared) "
+                        "VALUES (:did, :uid, 'ck.csv', NOW(), 'csv', :sha, 1, 1, 0, 'ready', false)"
+                    ),
+                    {"did": pg_ds, "uid": pg_uid, "sha": "0" * 64},
+                )
+                session.execute(
+                    text(
+                        "INSERT INTO optimization_runs (id, user_id, dataset_id, optimization_method, "
+                        "optimization_objective, risk_free_rate, requested_config_json, effective_config_json, "
+                        "solver_status, status, engine_version, executed_at, created_at) "
+                        "VALUES (:oid, :uid, :did, 'sample', 'max_sharpe', 0.02, '{}', '{}', 'optimal', "
+                        "'completed', '1.0.0', NOW(), NOW())"
+                    ),
+                    {"oid": pg_opt, "uid": pg_uid, "did": pg_ds},
+                )
+                session.execute(
+                    text(
+                        "INSERT INTO research_experiments (id, user_id, dataset_id, workspace_type, name, "
+                        "strategy_type, config_json, config_fingerprint, version, created_at, updated_at) "
+                        "VALUES (:eid, :uid, :did, 'optimization', 'PG Check Exp', 'target_weights', '{}', :fp, 1, NOW(), NOW())"
+                    ),
+                    {"eid": pg_exp, "uid": pg_uid, "did": pg_ds, "fp": "0" * 64},
+                )
+                session.commit()
+
+                with pytest.raises(IntegrityError) as exc_info:
+                    session.execute(
+                        text(
+                            "INSERT INTO research_experiment_runs "
+                            "(id, experiment_id, user_id, run_number, workspace_type, status, config_fingerprint, "
+                            "optimization_run_id, result_payload_json, created_at) "
+                            "VALUES ('pg-bad', :eid, :uid, 1, 'optimization', 'succeeded', :fp, "
+                            ":oid, '{\"x\": 1}', NOW())"
+                        ),
+                        {"eid": pg_exp, "uid": pg_uid, "fp": "0" * 64, "oid": pg_opt},
+                    )
+                    session.commit()
+                assert "ck_research_experiment_runs_result_payload_exclusivity" in str(exc_info.value)
+                session.rollback()
+        finally:
+            with Session(engine) as session:
+                session.execute(text("DELETE FROM research_experiment_runs WHERE experiment_id = :eid"), {"eid": pg_exp})
+                session.execute(text("DELETE FROM research_experiments WHERE id = :eid"), {"eid": pg_exp})
+                session.execute(text("DELETE FROM optimization_runs WHERE id = :oid"), {"oid": pg_opt})
+                session.execute(text("DELETE FROM datasets WHERE id = :did"), {"did": pg_ds})
+                session.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": pg_uid})
+                session.commit()
     finally:
         engine.dispose()

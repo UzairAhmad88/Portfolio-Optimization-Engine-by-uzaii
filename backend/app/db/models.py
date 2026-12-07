@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
     Date,
     DateTime,
@@ -26,6 +27,29 @@ from sqlalchemy import (
 from sqlalchemy.orm import relationship
 
 from app.db.base import Base
+
+DEFAULT_WORKSPACE_TYPE = "backtesting"
+SUPPORTED_WORKSPACE_TYPES: frozenset[str] = frozenset(
+    {
+        "backtesting",
+        "optimization",
+        "efficient_frontier",
+        "portfolio_comparison",
+        "risk_analytics",
+        "black_litterman",
+        "risk_parity",
+        "robust_optimization",
+        "factor_investing",
+        "multi_asset",
+        "execution",
+        "regime_switching",
+        "performance_attribution",
+        "copula_tail_risk",
+        "risk_simulation",
+        "scenario_analysis",
+        "performance",
+    }
+)
 
 
 class UserModel(Base):
@@ -417,6 +441,12 @@ class ScenarioRunModel(Base):
         nullable=False,
         index=True,
     )
+    snapshot_id = Column(
+        String(36),
+        ForeignKey("dataset_snapshots.id", name="fk_scenario_runs_snapshot_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     name = Column(String(150), nullable=False)
     scenario_type = Column(String(50), nullable=False)  # custom_asset_shock, historical_window, covariance_stress
     initial_capital = Column(Float, nullable=False, default=100000.0)
@@ -436,6 +466,7 @@ class ScenarioRunModel(Base):
 
     user = relationship("UserModel", backref="scenario_runs")
     dataset = relationship("DatasetModel", backref="scenario_runs")
+    snapshot = relationship("DatasetSnapshotModel", backref="scenario_runs")
 
     def get_request_config(self) -> dict[str, Any]:
         if not self.request_config_json:
@@ -490,6 +521,12 @@ class RiskSimulationRunModel(Base):
         nullable=False,
         index=True,
     )
+    snapshot_id = Column(
+        String(36),
+        ForeignKey("dataset_snapshots.id", name="fk_risk_simulation_runs_snapshot_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     name = Column(String(150), nullable=False)
     distribution = Column(String(50), nullable=False)  # multivariate_normal, multivariate_student_t
     rebalance_policy = Column(String(50), nullable=False)  # buy_and_hold, constant_weights
@@ -514,6 +551,7 @@ class RiskSimulationRunModel(Base):
 
     user = relationship("UserModel", backref="risk_simulation_runs")
     dataset = relationship("DatasetModel", backref="risk_simulation_runs")
+    snapshot = relationship("DatasetSnapshotModel", backref="risk_simulation_runs")
 
     def get_request_config(self) -> dict[str, Any]:
         if not self.request_config_json:
@@ -582,6 +620,12 @@ class PerformanceReportModel(Base):
         nullable=True,
         index=True,
     )
+    snapshot_id = Column(
+        String(36),
+        ForeignKey("dataset_snapshots.id", name="fk_performance_reports_snapshot_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     name = Column(String(150), nullable=False)
     benchmark_asset = Column(String(100), nullable=False)
     risk_free_rate = Column(Float, nullable=False, default=0.0)
@@ -601,6 +645,7 @@ class PerformanceReportModel(Base):
     user = relationship("UserModel", backref="performance_reports")
     dataset = relationship("DatasetModel", backref="performance_reports")
     backtest = relationship("BacktestRunModel", backref="performance_reports")
+    snapshot = relationship("DatasetSnapshotModel", backref="performance_reports")
 
     def get_metrics(self) -> dict[str, Any]:
         if not self.metrics_json:
@@ -655,6 +700,19 @@ class ResearchExperimentModel(Base):
         nullable=False,
         index=True,
     )
+    snapshot_id = Column(
+        String(36),
+        ForeignKey("dataset_snapshots.id", name="fk_research_experiments_snapshot_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    workspace_type = Column(
+        String(50),
+        nullable=False,
+        default=DEFAULT_WORKSPACE_TYPE,
+        server_default=DEFAULT_WORKSPACE_TYPE,
+        index=True,
+    )
     name = Column(String(150), nullable=False)
     description = Column(Text, nullable=True)
     strategy_type = Column(String(50), nullable=False)
@@ -675,6 +733,7 @@ class ResearchExperimentModel(Base):
 
     user = relationship("UserModel", backref="research_experiments")
     dataset = relationship("DatasetModel", backref="research_experiments")
+    snapshot = relationship("DatasetSnapshotModel", backref="research_experiments")
     runs = relationship(
         "ResearchExperimentRunModel",
         back_populates="experiment",
@@ -712,6 +771,16 @@ class ResearchExperimentRunModel(Base):
         index=True,
     )
     run_number = Column(Integer, nullable=False, default=1)
+    workspace_type = Column(
+        String(50),
+        nullable=False,
+        default=DEFAULT_WORKSPACE_TYPE,
+        server_default=DEFAULT_WORKSPACE_TYPE,
+        index=True,
+    )
+    model_name = Column(String(80), nullable=True)
+    model_version = Column(String(32), nullable=True)
+    random_seed = Column(Integer, nullable=True)
     status = Column(String(30), nullable=False, default="pending")
     dataset_version_hash = Column(String(64), nullable=True)
     snapshot_id = Column(
@@ -740,7 +809,21 @@ class ResearchExperimentRunModel(Base):
         nullable=True,
         index=True,
     )
+    optimization_run_id = Column(
+        String(36),
+        ForeignKey("optimization_runs.id", name="fk_research_experiment_runs_optimization_run_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    scenario_run_id = Column(
+        String(36),
+        ForeignKey("scenario_runs.id", name="fk_research_experiment_runs_scenario_run_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     summary_kpis_json = Column(Text, nullable=True)
+    result_payload_json = Column(Text, nullable=True)
+    reproducibility_json = Column(Text, nullable=True)
     error_message = Column(Text, nullable=True)
     created_at = Column(
         DateTime(timezone=True),
@@ -754,13 +837,44 @@ class ResearchExperimentRunModel(Base):
     backtest = relationship("BacktestRunModel", backref="research_experiment_runs")
     performance_report = relationship("PerformanceReportModel", backref="research_experiment_runs")
     risk_simulation = relationship("RiskSimulationRunModel", backref="research_experiment_runs")
+    optimization_run = relationship("OptimizationRunModel", backref="research_experiment_runs")
+    scenario_run = relationship("ScenarioRunModel", backref="research_experiment_runs")
     snapshot = relationship("DatasetSnapshotModel", backref="research_experiment_runs")
+
+    __table_args__ = (
+        CheckConstraint(
+            "result_payload_json IS NULL OR ("
+            "backtest_id IS NULL AND "
+            "performance_report_id IS NULL AND "
+            "risk_simulation_id IS NULL AND "
+            "optimization_run_id IS NULL AND "
+            "scenario_run_id IS NULL"
+            ")",
+            name="ck_research_experiment_runs_result_payload_exclusivity",
+        ),
+    )
 
     def get_summary_kpis(self) -> dict[str, Any]:
         if not self.summary_kpis_json:
             return {}
         try:
             return json.loads(self.summary_kpis_json)
+        except Exception:
+            return {}
+
+    def get_result_payload(self) -> dict[str, Any]:
+        if not self.result_payload_json:
+            return {}
+        try:
+            return json.loads(self.result_payload_json)
+        except Exception:
+            return {}
+
+    def get_reproducibility(self) -> dict[str, Any]:
+        if not self.reproducibility_json:
+            return {}
+        try:
+            return json.loads(self.reproducibility_json)
         except Exception:
             return {}
 
@@ -886,6 +1000,12 @@ class OptimizationRunModel(Base):
         nullable=True,
         index=True,
     )
+    snapshot_id = Column(
+        String(36),
+        ForeignKey("dataset_snapshots.id", name="fk_optimization_runs_snapshot_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     dataset_hash = Column(String(64), nullable=True)
     optimization_method = Column(String(64), nullable=False)
     optimization_objective = Column(String(64), nullable=False)
@@ -917,6 +1037,7 @@ class OptimizationRunModel(Base):
     user = relationship("UserModel", backref="optimization_runs")
     portfolio = relationship("PortfolioModel", backref="optimization_runs")
     dataset = relationship("DatasetModel", backref="optimization_runs")
+    snapshot = relationship("DatasetSnapshotModel", backref="optimization_runs")
 
     __table_args__ = (
         Index("ix_optimization_runs_user_created", "user_id", "created_at"),
