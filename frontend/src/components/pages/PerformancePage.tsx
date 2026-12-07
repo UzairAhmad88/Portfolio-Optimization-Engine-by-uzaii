@@ -12,6 +12,7 @@ import {
   TrendingDown,
 } from 'lucide-react';
 import { apiClient } from '../../api/client';
+import { ConfirmDialog } from '../common/ConfirmDialog';
 import { useDataset } from '../../context/DatasetContext';
 import type {
   BacktestListItem,
@@ -47,6 +48,8 @@ export const PerformancePage: React.FC<PerformancePageProps> = ({ initialPortfol
   const [savedBacktests, setSavedBacktests] = useState<BacktestListItem[]>([]);
   const [selectedBacktestId, setSelectedBacktestId] = useState<string>('');
   const [loadingBacktests, setLoadingBacktests] = useState<boolean>(false);
+  const [pendingDeleteReportId, setPendingDeleteReportId] = useState<string | null>(null);
+  const [isDeletingReport, setIsDeletingReport] = useState<boolean>(false);
 
   // Saved reports history drawer
   const [savedReports, setSavedReports] = useState<PerformanceReportListItem[]>([]);
@@ -244,17 +247,26 @@ export const PerformancePage: React.FC<PerformancePageProps> = ({ initialPortfol
     }
   };
 
-  const handleDeleteSavedReport = async (e: React.MouseEvent, reportId: string) => {
+  const handleDeleteSavedReport = (e: React.MouseEvent, reportId: string) => {
     e.stopPropagation();
-    if (!confirm('Are you sure you want to delete this saved performance report?')) return;
+    setPendingDeleteReportId(reportId);
+  };
+
+  const confirmDeleteSavedReport = async () => {
+    if (!pendingDeleteReportId) return;
+    setIsDeletingReport(true);
+    setError(null);
     try {
-      await apiClient.deletePerformanceReport(reportId);
-      setSavedReports((prev) => prev.filter((r) => r.id !== reportId));
-      if (result && result.id === reportId) {
+      await apiClient.deletePerformanceReport(pendingDeleteReportId);
+      setSavedReports((prev) => prev.filter((r) => r.id !== pendingDeleteReportId));
+      if (result && result.id === pendingDeleteReportId) {
         setResult(null);
       }
+      setPendingDeleteReportId(null);
     } catch (err: any) {
-      alert('Failed to delete report: ' + err.message);
+      setError(err?.message || 'Failed to delete saved performance report.');
+    } finally {
+      setIsDeletingReport(false);
     }
   };
 
@@ -924,6 +936,16 @@ export const PerformancePage: React.FC<PerformancePageProps> = ({ initialPortfol
           weights are unobserved in the uploaded price dataset. These analytics do not constitute investment recommendations.
         </div>
       </div>
+      <ConfirmDialog
+        isOpen={pendingDeleteReportId !== null}
+        title="Delete Performance Report"
+        message="Are you sure you want to delete this saved performance report? This action cannot be undone."
+        confirmLabel="Delete Report"
+        variant="danger"
+        isConfirming={isDeletingReport}
+        onConfirm={confirmDeleteSavedReport}
+        onCancel={() => setPendingDeleteReportId(null)}
+      />
     </div>
   );
 };

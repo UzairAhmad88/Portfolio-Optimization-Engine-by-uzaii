@@ -129,7 +129,7 @@ export const ReportsPage: React.FC = () => {
       window.URL.revokeObjectURL(url);
       document.body.removeChild(a);
     } catch (err: any) {
-      alert(`PDF Export failed: ${err.message || 'Server-side rendering error'}`);
+      setError(err?.message || 'PDF export failed. Please verify the selected backtest and try again.');
     } finally {
       setDownloadingId(null);
     }
@@ -161,21 +161,23 @@ export const ReportsPage: React.FC = () => {
       setReports((prev) => [newReport, ...prev]);
       if (typeof apiClient.createReportRecord === 'function') {
         const mappedType = selectedReportType === 'unified_tear_sheet' ? 'unified' : selectedReportType;
-        void apiClient
-          .createReportRecord({
+        try {
+          const saved = await apiClient.createReportRecord({
             backtest_id: selectedBacktestId,
             report_type: mappedType,
             report_title: newReport.name,
-          })
-          .then((saved) => setSavedReportRecords((prev) => [saved, ...prev]))
-          .catch(() => {});
+          });
+          setSavedReportRecords((prev) => [saved, ...prev]);
+        } catch {
+          setRecordsError('Report preview opened, but archiving the persistent report record failed. Please try again.');
+        }
       }
       setIsGenerateModalOpen(false);
 
       // Automatically open preview for the generated report
       await handlePreviewReport(newReport);
     } catch (err: any) {
-      alert(`Report compilation failed: ${err.message}`);
+      setError(err?.message || 'Report compilation failed. Please verify your inputs and try again.');
     } finally {
       setIsGenerating(false);
     }
@@ -505,15 +507,20 @@ export const ReportsPage: React.FC = () => {
                           <button
                             type="button"
                             onClick={async () => {
-                              const blob = await apiClient.downloadReportRecord(rec.id);
-                              const url = window.URL.createObjectURL(blob);
-                              const a = document.createElement('a');
-                              a.href = url;
-                              a.download = `${rec.report_type}_${rec.id.slice(0, 8)}.pdf`;
-                              document.body.appendChild(a);
-                              a.click();
-                              window.URL.revokeObjectURL(url);
-                              document.body.removeChild(a);
+                              setRecordsError(null);
+                              try {
+                                const blob = await apiClient.downloadReportRecord(rec.id);
+                                const url = window.URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = `${rec.report_type}_${rec.id.slice(0, 8)}.pdf`;
+                                document.body.appendChild(a);
+                                a.click();
+                                window.URL.revokeObjectURL(url);
+                                document.body.removeChild(a);
+                              } catch (err: any) {
+                                setRecordsError(err?.message || 'Unable to download PDF artifact.');
+                              }
                             }}
                             className="btn btn-secondary"
                             style={{ padding: '4px 8px', fontSize: '11px' }}
@@ -526,9 +533,14 @@ export const ReportsPage: React.FC = () => {
                             <button
                               type="button"
                               onClick={async () => {
-                                await apiClient.deleteReportRecord(rec.id);
-                                setConfirmDeleteId(null);
-                                await loadData();
+                                setRecordsError(null);
+                                try {
+                                  await apiClient.deleteReportRecord(rec.id);
+                                  setConfirmDeleteId(null);
+                                  await loadData();
+                                } catch (err: any) {
+                                  setRecordsError(err?.message || 'Unable to delete archived report record.');
+                                }
                               }}
                               className="btn btn-danger"
                               style={{ padding: '4px 8px', fontSize: '11px' }}

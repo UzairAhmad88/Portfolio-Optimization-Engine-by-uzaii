@@ -41,6 +41,8 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
   const [savedRuns, setSavedRuns] = useState<OptimizationRunResponse[]>([]);
   const [isLoadingRuns, setIsLoadingRuns] = useState<boolean>(false);
   const [runsError, setRunsError] = useState<string | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
 
   const loadOptimizationRuns = async () => {
     if (typeof apiClient.listOptimizationRuns !== 'function') return;
@@ -105,17 +107,23 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
     try {
       let result: OptimizationResponse | null = null;
       if (typeof apiClient.createOptimizationRun === 'function') {
-        const savedRun = await apiClient.createOptimizationRun(request);
+        const savedRun = await apiClient.createOptimizationRun(
+          request,
+          initialPortfolio?.portfolio_id ?? null
+        );
         if (savedRun.status === 'failed' || !savedRun.optimization_result?.is_success) {
           setSolverError(savedRun.error_message || 'Numerical solver failed to find feasible allocation.');
           setOptimizationResult(null);
+          setSelectedRunId(savedRun.id);
           await loadOptimizationRuns();
           return;
         }
         result = savedRun.optimization_result;
+        setSelectedRunId(savedRun.id);
         await loadOptimizationRuns();
       } else {
         result = await apiClient.optimizePortfolio(request);
+        setSelectedRunId(null);
       }
       setOptimizationResult(result);
       if (onAnalysisComplete && result) {
@@ -431,7 +439,7 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
         </div>
 
         {runsError ? (
-          <div className="alert alert-error" style={{ fontSize: '12px' }}>{runsError}</div>
+          <div className="alert alert-danger" style={{ fontSize: '12px' }}>{runsError}</div>
         ) : isLoadingRuns ? (
           <div style={{ padding: '16px', fontSize: '13px', color: 'var(--text-muted)' }}>Loading optimization history...</div>
         ) : savedRuns.length === 0 ? (
@@ -453,40 +461,83 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {savedRuns.map((run) => (
-                  <tr key={run.id}>
-                    <td style={{ fontWeight: 600 }}>{run.optimization_objective}</td>
-                    <td className="font-mono" style={{ fontSize: '12px' }}>{run.optimization_method}</td>
-                    <td>
-                      <span className={`badge ${run.status === 'completed' ? 'badge-success' : 'badge-danger'}`}>
-                        {run.status} ({run.solver_status})
-                      </span>
-                    </td>
-                    <td className="num-cell font-mono">
-                      {run.expected_return != null ? `${(run.expected_return * 100).toFixed(2)}%` : '—'}
-                    </td>
-                    <td className="num-cell font-mono">
-                      {run.sharpe_ratio != null ? run.sharpe_ratio.toFixed(2) : '—'}
-                    </td>
-                    <td className="font-mono" style={{ fontSize: '11px' }}>
-                      {new Date(run.executed_at).toLocaleString()}
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await apiClient.deleteOptimizationRun(run.id);
-                          await loadOptimizationRuns();
-                        }}
-                        className="btn btn-outline"
-                        style={{ padding: '3px 8px', fontSize: '11px', color: 'var(--danger)' }}
-                        title="Delete optimization run"
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {savedRuns.map((run) => {
+                  const isSelected = selectedRunId === run.id;
+                  const canLoad = run.status === 'completed' && Boolean(run.optimization_result);
+                  return (
+                    <tr
+                      key={run.id}
+                      style={isSelected ? { background: 'rgba(56, 189, 248, 0.08)' } : undefined}
+                    >
+                      <td style={{ fontWeight: 600 }}>{run.optimization_objective}</td>
+                      <td className="font-mono" style={{ fontSize: '12px' }}>{run.optimization_method}</td>
+                      <td>
+                        <span className={`badge ${run.status === 'completed' ? 'badge-success' : 'badge-danger'}`}>
+                          {run.status} ({run.solver_status})
+                        </span>
+                      </td>
+                      <td className="num-cell font-mono">
+                        {run.expected_return != null ? `${(run.expected_return * 100).toFixed(2)}%` : '—'}
+                      </td>
+                      <td className="num-cell font-mono">
+                        {run.sharpe_ratio != null ? run.sharpe_ratio.toFixed(2) : '—'}
+                      </td>
+                      <td className="font-mono" style={{ fontSize: '11px' }}>
+                        {new Date(run.executed_at).toLocaleString()}
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (canLoad && run.optimization_result) {
+                                setOptimizationResult(run.optimization_result);
+                                setSelectedRunId(run.id);
+                                setSolverError(null);
+                              } else {
+                                setSelectedRunId(run.id);
+                                setOptimizationResult(null);
+                                setSolverError(
+                                  run.error_message || 'This optimization run failed and has no saved allocation.'
+                                );
+                              }
+                            }}
+                            className="btn btn-secondary"
+                            style={{ padding: '3px 8px', fontSize: '11px' }}
+                            title={canLoad ? 'Load saved optimization result' : 'Inspect failed run error'}
+                          >
+                            {isSelected ? 'Loaded' : canLoad ? 'Load' : 'Inspect'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingRunId === run.id}
+                            onClick={async () => {
+                              setDeletingRunId(run.id);
+                              setRunsError(null);
+                              try {
+                                await apiClient.deleteOptimizationRun(run.id);
+                                if (selectedRunId === run.id) {
+                                  setSelectedRunId(null);
+                                  setOptimizationResult(null);
+                                }
+                                await loadOptimizationRuns();
+                              } catch (err: any) {
+                                setRunsError(err?.message || 'Failed to delete optimization run.');
+                              } finally {
+                                setDeletingRunId(null);
+                              }
+                            }}
+                            className="btn btn-outline"
+                            style={{ padding: '3px 8px', fontSize: '11px', color: 'var(--danger)' }}
+                            title="Delete optimization run"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

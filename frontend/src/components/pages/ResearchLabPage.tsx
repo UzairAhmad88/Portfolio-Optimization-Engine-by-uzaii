@@ -13,6 +13,7 @@ import {
   TrendingDown,
 } from 'lucide-react';
 import { apiClient } from '../../api/client';
+import { ConfirmDialog } from '../common/ConfirmDialog';
 import { useDataset } from '../../context/DatasetContext';
 import { SnapshotProvenanceBadge } from '../common/SnapshotProvenanceBadge';
 import { OverfittingDiagnosticsStudio } from '../research/OverfittingDiagnosticsStudio';
@@ -45,6 +46,8 @@ export const ResearchLabPage: React.FC = () => {
   const [selectedRunDetail, setSelectedRunDetail] = useState<ExperimentRunResponse | null>(null);
   const [loadingRuns, setLoadingRuns] = useState<boolean>(false);
   const [isExecutingRun, setIsExecutingRun] = useState<boolean>(false);
+  const [pendingDeleteExperiment, setPendingDeleteExperiment] = useState<{ id: string; name: string } | null>(null);
+  const [isDeletingExperiment, setIsDeletingExperiment] = useState<boolean>(false);
 
   // Form state for creating an experiment
   const [expName, setExpName] = useState<string>('Momentum vs Benchmark Alpha Hypothesis');
@@ -179,19 +182,26 @@ export const ResearchLabPage: React.FC = () => {
     }
   };
 
-  const handleDeleteExperiment = async (expId: string, expName: string) => {
-    if (!window.confirm(`Are you sure you want to delete research experiment "${expName}"? All execution runs will be permanently pruned.`)) {
-      return;
-    }
+  const handleDeleteExperiment = (expId: string, expName: string) => {
+    setPendingDeleteExperiment({ id: expId, name: expName });
+  };
+
+  const confirmDeleteExperiment = async () => {
+    if (!pendingDeleteExperiment) return;
+    setIsDeletingExperiment(true);
+    setExperimentError(null);
     try {
-      await apiClient.deleteExperiment(expId);
-      if (selectedExperiment?.id === expId) {
+      await apiClient.deleteExperiment(pendingDeleteExperiment.id);
+      if (selectedExperiment?.id === pendingDeleteExperiment.id) {
         setSelectedExperiment(null);
         setActiveTab('library');
       }
+      setPendingDeleteExperiment(null);
       loadExperiments();
     } catch (err: any) {
-      alert(err.message || 'Failed to delete experiment.');
+      setExperimentError(err?.message || 'Failed to delete experiment.');
+    } finally {
+      setIsDeletingExperiment(false);
     }
   };
 
@@ -952,8 +962,9 @@ export const ResearchLabPage: React.FC = () => {
                                 try {
                                   const full = await apiClient.getExperimentRun(r.id);
                                   setSelectedRunDetail(full);
+                                  setExperimentError(null);
                                 } catch (err: any) {
-                                  alert(err.message || 'Failed to fetch run details.');
+                                  setExperimentError(err?.message || 'Failed to fetch run details.');
                                 }
                               }}
                               className="btn btn-secondary btn-sm"
@@ -1331,6 +1342,21 @@ export const ResearchLabPage: React.FC = () => {
           onSelectExperiment={(expId) => setSelectedExpForOverfitting(expId)}
         />
       )}
+
+      <ConfirmDialog
+        isOpen={pendingDeleteExperiment !== null}
+        title="Delete Research Experiment"
+        message={
+          pendingDeleteExperiment
+            ? `Are you sure you want to delete research experiment "${pendingDeleteExperiment.name}"? All execution runs will be permanently pruned.`
+            : ''
+        }
+        confirmLabel="Delete Experiment"
+        variant="danger"
+        isConfirming={isDeletingExperiment}
+        onConfirm={confirmDeleteExperiment}
+        onCancel={() => setPendingDeleteExperiment(null)}
+      />
     </div>
   );
 };
