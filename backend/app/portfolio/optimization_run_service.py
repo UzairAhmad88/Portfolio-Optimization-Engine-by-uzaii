@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from app.auth.dependencies import check_dataset_access
 from app.db.models import OptimizationRunModel, PortfolioModel, UserModel
 from app.market_data.repository import get_dataset_by_id
+from app.market_data.snapshot_service import resolve_snapshot_price_panel
 from app.portfolio.models import OptimizationRequest, OptimizationResponse
 from app.portfolio.optimization_service import execute_portfolio_optimization
 from app.security.audit import record_audit_event
@@ -28,6 +29,7 @@ from app.security.audit import record_audit_event
 class OptimizationRunCreateRequest(BaseModel):
     optimization_request: OptimizationRequest
     portfolio_id: str | None = Field(default=None, description="Optional persistent portfolio ID.")
+    snapshot_id: str | None = Field(default=None, description="Optional immutable dataset snapshot ID.")
 
 
 class OptimizationRunResponse(BaseModel):
@@ -35,6 +37,7 @@ class OptimizationRunResponse(BaseModel):
     user_id: str
     portfolio_id: str | None = None
     dataset_id: str | None = None
+    snapshot_id: str | None = None
     dataset_hash: str | None = None
     optimization_method: str
     optimization_objective: str
@@ -66,6 +69,7 @@ def _model_to_response(m: OptimizationRunModel) -> OptimizationRunResponse:
         user_id=m.user_id,
         portfolio_id=m.portfolio_id,
         dataset_id=m.dataset_id,
+        snapshot_id=m.snapshot_id,
         dataset_hash=m.dataset_hash,
         optimization_method=m.optimization_method,
         optimization_objective=m.optimization_objective,
@@ -106,7 +110,30 @@ def create_persisted_optimization_run(
     ds_model = get_dataset_by_id(session, dataset_id)
     dataset_hash = ds_model.content_sha256 if ds_model is not None else None
 
-    result = execute_portfolio_optimization(opt_req)
+    snapshot_used_id: str | None = None
+    snapshot_provenance: dict[str, Any] | None = None
+    if req.snapshot_id is not None:
+        clean_prices, resolved_assets, snap_currency, _periods, snapshot_provenance = (
+            resolve_snapshot_price_panel(
+                snapshot_id=req.snapshot_id,
+                user=current_user,
+                session=session,
+                requested_assets=opt_req.portfolio.assets,
+                start_date=opt_req.portfolio.start_date,
+                end_date=opt_req.portfolio.end_date,
+                expected_dataset_id=dataset_id,
+            )
+        )
+        snapshot_used_id = req.snapshot_id
+        result = execute_portfolio_optimization(
+            opt_req,
+            snapshot_price_df=clean_prices,
+            snapshot_assets=resolved_assets,
+            snapshot_currency=snap_currency,
+        )
+    else:
+        result = execute_portfolio_optimization(opt_req)
+
     now_utc = datetime.now(timezone.utc)
     run_id = str(uuid4())
 
@@ -114,6 +141,7 @@ def create_persisted_optimization_run(
     cov_method = "sample"
     effective_cfg = {
         "dataset_id": dataset_id,
+        "snapshot_id": snapshot_used_id,
         "objective": str(opt_req.objective),
         "covariance_method": cov_method,
         "risk_free_rate": float(opt_req.risk_free_rate),
@@ -121,6 +149,24 @@ def create_persisted_optimization_run(
     }
     constraints_json = json.dumps(opt_req.portfolio.constraints.model_dump(mode="json")) if opt_req.portfolio.constraints else None
     solver_status_val = str(result.solver_diagnostics.status) if result.solver_diagnostics else ("optimal" if result.is_success else "failed")
+
+    repro_payload: dict[str, Any] = {
+        "dataset_id": dataset_id,
+        "dataset_hash": dataset_hash,
+        "engine_version": "1.0.0",
+        "objective": str(opt_req.objective),
+        "covariance_method": cov_method,
+    }
+    if snapshot_used_id and snapshot_provenance is not None:
+        repro_payload.update(
+            {
+                "snapshot_id": snapshot_used_id,
+                "manifest_sha256": snapshot_provenance.get("manifest_sha256"),
+                "as_of_date": snapshot_provenance.get("as_of_date"),
+                "point_in_time_status": snapshot_provenance.get("point_in_time_status"),
+                "verified_replay": True,
+            }
+        )
 
     if result.is_success and result.metrics is not None:
         exp_ret = Decimal(str(round(float(result.metrics.expected_return), 8)))
@@ -131,6 +177,7 @@ def create_persisted_optimization_run(
             user_id=current_user.id,
             portfolio_id=portfolio_id,
             dataset_id=dataset_id,
+            snapshot_id=snapshot_used_id,
             dataset_hash=dataset_hash,
             optimization_method=cov_method,
             optimization_objective=str(opt_req.objective),
@@ -147,15 +194,7 @@ def create_persisted_optimization_run(
             status="completed",
             error_message=None,
             engine_version="1.0.0",
-            reproducibility_json=json.dumps(
-                {
-                    "dataset_id": dataset_id,
-                    "dataset_hash": dataset_hash,
-                    "engine_version": "1.0.0",
-                    "objective": str(opt_req.objective),
-                    "covariance_method": cov_method,
-                }
-            ),
+            reproducibility_json=json.dumps(repro_payload),
             executed_at=now_utc,
             created_at=now_utc,
         )
@@ -168,7 +207,7 @@ def create_persisted_optimization_run(
             user_id=current_user.id,
             resource_type="optimization_run",
             resource_id=run_id,
-            metadata={"dataset_id": dataset_id, "objective": str(opt_req.objective)},
+            metadata={"dataset_id": dataset_id, "snapshot_id": snapshot_used_id, "objective": str(opt_req.objective)},
             commit=False,
         )
         session.commit()
@@ -184,6 +223,7 @@ def create_persisted_optimization_run(
         user_id=current_user.id,
         portfolio_id=portfolio_id,
         dataset_id=dataset_id,
+        snapshot_id=snapshot_used_id,
         dataset_hash=dataset_hash,
         optimization_method=cov_method,
         optimization_objective=str(opt_req.objective),
@@ -200,7 +240,7 @@ def create_persisted_optimization_run(
         status="failed",
         error_message=err_msg,
         engine_version="1.0.0",
-        reproducibility_json=json.dumps({"dataset_id": dataset_id, "dataset_hash": dataset_hash}),
+        reproducibility_json=json.dumps(repro_payload),
         executed_at=now_utc,
         created_at=now_utc,
     )

@@ -37,7 +37,13 @@ from app.portfolio.service import (
     get_dataset_assets,
     validate_portfolio_definition,
 )
-from app.quant.constraints import validate_weights_against_constraints
+from app.quant.constraints import (
+    ConstraintInfeasibleError,
+    ConstraintValidationError,
+    InvestmentConstraints,
+    check_constraint_feasibility,
+    validate_weights_against_constraints,
+)
 from app.quant.covariance import covariance_matrix
 from app.quant.optimization import (
     EfficientFrontierResult,
@@ -55,6 +61,7 @@ from app.quant.portfolio import (
     portfolio_variance,
     portfolio_volatility,
     summarize_weights,
+    validate_weights,
 )
 from app.quant.returns import simple_returns
 from app.quant.risk import annual_to_periodic_rate, portfolio_risk_summary
@@ -65,6 +72,9 @@ def _prepare_portfolio_market_data(
     annualized: bool,
     periods_per_year: int,
     risk_free_rate: float,
+    snapshot_price_df: pd.DataFrame | None = None,
+    snapshot_assets: list[str] | None = None,
+    snapshot_currency: str | None = None,
 ) -> tuple[
     list[str] | None,
     dict[str, str] | None,
@@ -81,131 +91,245 @@ def _prepare_portfolio_market_data(
     """
     Validates portfolio definition, extracts authoritative historical prices,
     aligns trading days, and computes expected return vector and covariance matrix.
+    When `snapshot_price_df` is provided, uses the verified immutable snapshot panel
+    exclusively and never queries mutable operational rows.
     """
     warnings: list[str] = []
     errors: list[str] = []
 
-    # 1. Multi-layer Portfolio Definition Validation
-    validation_report = validate_portfolio_definition(portfolio)
-    if not validation_report.is_valid:
-        return (
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            0.0,
-            validation_report.date_coverage,
-            "USD",
-            validation_report.warnings,
-            validation_report.errors,
-        )
+    if snapshot_price_df is not None:
+        currency = snapshot_currency or "USD"
+        if (
+            portfolio.start_date
+            and portfolio.end_date
+            and portfolio.start_date > portfolio.end_date
+        ):
+            errors.append(
+                f"Invalid historical period: start_date ({portfolio.start_date}) is after end_date ({portfolio.end_date})."
+            )
 
-    # 2. Retrieve Raw Rows and Build Asset Lookup
-    try:
-        available_assets = get_dataset_assets(portfolio.dataset_id)
-        raw_rows = get_dataset_rows(portfolio.dataset_id)
-    except DatasetNotFoundError as exc:
-        return (
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            0.0,
-            {},
-            "USD",
-            [],
-            [str(exc)],
-        )
+        available_ids = list(snapshot_assets or snapshot_price_df.columns)
+        by_ticker: dict[str, list[str]] = defaultdict(list)
+        for aid in available_ids:
+            by_ticker[aid.split(":")[0].upper()].append(aid)
 
-    asset_by_id: dict[str, AssetMetadata] = {a.asset_id: a for a in available_assets}
-    assets_by_ticker: dict[str, list[AssetMetadata]] = defaultdict(list)
-    for a in available_assets:
-        assets_by_ticker[a.ticker].append(a)
+        resolved_asset_ids = []
+        asset_id_map = {}
+        for raw_sel in portfolio.assets:
+            sel = str(raw_sel).strip().upper()
+            if sel in available_ids:
+                resolved_id = sel
+            elif sel in by_ticker:
+                candidates = by_ticker[sel]
+                if len(candidates) == 1:
+                    resolved_id = candidates[0]
+                else:
+                    markets = [c.split(":")[1] if ":" in c else "" for c in candidates]
+                    errors.append(
+                        f"Ambiguous ticker '{sel}' matches multiple markets ({markets}) in snapshot."
+                    )
+                    continue
+            else:
+                errors.append(f"Unresolvable asset '{sel}' in snapshot.")
+                continue
+            resolved_asset_ids.append(resolved_id)
+            asset_id_map[resolved_id] = resolved_id
+            asset_id_map[resolved_id.split(":")[0]] = resolved_id
 
-    resolved_asset_metadata: list[AssetMetadata] = []
-    resolved_asset_ids: list[str] = []
-    asset_id_map: dict[str, str] = {}
+        clean_price_df = pd.DataFrame()
+        common_obs_count = 0
+        if resolved_asset_ids and not errors:
+            clean_price_df = snapshot_price_df[resolved_asset_ids].dropna(how="any").astype(float)
+            clean_price_df.sort_index(inplace=True)
+            common_obs_count = len(clean_price_df)
+            if common_obs_count < 2:
+                errors.append(
+                    f"Selected assets share {common_obs_count} common trading observation dates in snapshot. "
+                    "At least 2 synchronized observations are required to calculate returns and risk metrics."
+                )
+            elif common_obs_count < len(resolved_asset_ids) + 1:
+                warnings.append(
+                    f"Observation count ({common_obs_count}) is relatively small for {len(resolved_asset_ids)} assets. "
+                    "Sample covariance matrix may be rank-deficient or ill-conditioned."
+                )
 
-    for raw_sel in portfolio.assets:
-        sel = str(raw_sel).strip().upper()
-        if sel in asset_by_id:
-            meta = asset_by_id[sel]
-        elif sel in assets_by_ticker and len(assets_by_ticker[sel]) == 1:
-            meta = assets_by_ticker[sel][0]
-        else:
-            errors.append(f"Unresolvable asset '{sel}'.")
-            continue
+        quant_constraints: InvestmentConstraints | None = None
+        if resolved_asset_ids:
+            try:
+                quant_constraints = _build_quant_constraints(
+                    portfolio.constraints, asset_id_map
+                )
+                feas_report = check_constraint_feasibility(
+                    resolved_asset_ids, quant_constraints
+                )
+                if not feas_report.is_feasible:
+                    errors.extend(feas_report.messages)
+            except (
+                ConstraintInfeasibleError,
+                ConstraintValidationError,
+                ValueError,
+            ) as exc:
+                errors.append(f"Constraint configuration error: {exc}")
 
-        resolved_asset_metadata.append(meta)
-        resolved_asset_ids.append(meta.asset_id)
-        asset_id_map[meta.asset_id] = meta.asset_id
-        asset_id_map[meta.ticker] = meta.asset_id
+        if portfolio.weights is not None and resolved_asset_ids:
+            mapped_weights: dict[str, float] = {}
+            for raw_k, w in portfolio.weights.items():
+                norm_k = str(raw_k).strip().upper()
+                resolved_k = asset_id_map.get(norm_k, norm_k)
+                mapped_weights[resolved_k] = float(w)
+            try:
+                validate_weights(mapped_weights, expected_assets=resolved_asset_ids)
+                if quant_constraints is not None:
+                    errors.extend(
+                        validate_weights_against_constraints(
+                            mapped_weights, resolved_asset_ids, quant_constraints
+                        )
+                    )
+            except (ValueError, TypeError) as exc:
+                errors.append(f"Weight validation failed: {exc}")
 
-    if errors:
-        return (
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            0.0,
-            {},
-            "USD",
-            warnings,
-            errors,
-        )
+        if errors:
+            return (
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0.0,
+                {
+                    "requested_start_date": portfolio.start_date.isoformat() if portfolio.start_date else None,
+                    "requested_end_date": portfolio.end_date.isoformat() if portfolio.end_date else None,
+                    "common_observation_count": common_obs_count,
+                    "effective_start_date": str(clean_price_df.index[0]) if common_obs_count > 0 else None,
+                    "effective_end_date": str(clean_price_df.index[-1]) if common_obs_count > 0 else None,
+                },
+                currency,
+                warnings,
+                errors,
+            )
+    else:
+        # 1. Multi-layer Portfolio Definition Validation (legacy operational path)
+        validation_report = validate_portfolio_definition(portfolio)
+        if not validation_report.is_valid:
+            return (
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0.0,
+                validation_report.date_coverage,
+                "USD",
+                validation_report.warnings,
+                validation_report.errors,
+            )
 
-    currency = resolved_asset_metadata[0].currency if resolved_asset_metadata else "USD"
+        # 2. Retrieve Raw Rows and Build Asset Lookup
+        try:
+            available_assets = get_dataset_assets(portfolio.dataset_id)
+            raw_rows = get_dataset_rows(portfolio.dataset_id)
+        except DatasetNotFoundError as exc:
+            return (
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0.0,
+                {},
+                "USD",
+                [],
+                [str(exc)],
+            )
 
-    # 3. Build Historical Price Matrix
-    prices_by_date_asset: dict[tuple[str, str], float] = {}
-    used_unadjusted: set[str] = set()
+        asset_by_id: dict[str, AssetMetadata] = {a.asset_id: a for a in available_assets}
+        assets_by_ticker: dict[str, list[AssetMetadata]] = defaultdict(list)
+        for a in available_assets:
+            assets_by_ticker[a.ticker].append(a)
 
-    for r in raw_rows:
-        row_asset_id = f"{r['ticker']}:{r['market']}"
-        if row_asset_id not in resolved_asset_ids:
-            continue
+        resolved_asset_metadata: list[AssetMetadata] = []
+        resolved_asset_ids = []
+        asset_id_map = {}
 
-        d_str = r.get("date")
-        if not d_str:
-            continue
+        for raw_sel in portfolio.assets:
+            sel = str(raw_sel).strip().upper()
+            if sel in asset_by_id:
+                meta = asset_by_id[sel]
+            elif sel in assets_by_ticker and len(assets_by_ticker[sel]) == 1:
+                meta = assets_by_ticker[sel][0]
+            else:
+                errors.append(f"Unresolvable asset '{sel}'.")
+                continue
 
-        row_d = date.fromisoformat(d_str)
-        if portfolio.start_date and row_d < portfolio.start_date:
-            continue
-        if portfolio.end_date and row_d > portfolio.end_date:
-            continue
+            resolved_asset_metadata.append(meta)
+            resolved_asset_ids.append(meta.asset_id)
+            asset_id_map[meta.asset_id] = meta.asset_id
+            asset_id_map[meta.ticker] = meta.asset_id
 
-        p_val = r.get("adjusted_close")
-        if p_val is not None and isinstance(p_val, (int, float)) and p_val > 0.0:
-            price = float(p_val)
-        else:
-            price = float(r["close"])
-            used_unadjusted.add(row_asset_id)
+        if errors:
+            return (
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0.0,
+                {},
+                "USD",
+                warnings,
+                errors,
+            )
 
-        prices_by_date_asset[(d_str, row_asset_id)] = price
+        currency = resolved_asset_metadata[0].currency if resolved_asset_metadata else "USD"
 
-    if used_unadjusted:
-        warnings.append(
-            f"Unadjusted close used for assets: {sorted(used_unadjusted)}; "
-            "returns may be distorted by historical splits or dividend distributions."
-        )
+        # 3. Build Historical Price Matrix
+        prices_by_date_asset: dict[tuple[str, str], float] = {}
+        used_unadjusted: set[str] = set()
 
-    all_dates = sorted({d for d, _ in prices_by_date_asset.keys()})
-    price_data: dict[str, list[float | None]] = {aid: [] for aid in resolved_asset_ids}
+        for r in raw_rows:
+            row_asset_id = f"{r['ticker']}:{r['market']}"
+            if row_asset_id not in resolved_asset_ids:
+                continue
 
-    for d in all_dates:
-        for aid in resolved_asset_ids:
-            price_data[aid].append(prices_by_date_asset.get((d, aid)))
+            d_str = r.get("date")
+            if not d_str:
+                continue
 
-    raw_price_df = pd.DataFrame(price_data, index=all_dates)
-    clean_price_df = raw_price_df.dropna(how="any").astype(float)
-    common_obs_count = len(clean_price_df)
+            row_d = date.fromisoformat(d_str)
+            if portfolio.start_date and row_d < portfolio.start_date:
+                continue
+            if portfolio.end_date and row_d > portfolio.end_date:
+                continue
+
+            p_val = r.get("adjusted_close")
+            if p_val is not None and isinstance(p_val, (int, float)) and p_val > 0.0:
+                price = float(p_val)
+            else:
+                price = float(r["close"])
+                used_unadjusted.add(row_asset_id)
+
+            prices_by_date_asset[(d_str, row_asset_id)] = price
+
+        if used_unadjusted:
+            warnings.append(
+                f"Unadjusted close used for assets: {sorted(used_unadjusted)}; "
+                "returns may be distorted by historical splits or dividend distributions."
+            )
+
+        all_dates = sorted({d for d, _ in prices_by_date_asset.keys()})
+        price_data: dict[str, list[float | None]] = {aid: [] for aid in resolved_asset_ids}
+
+        for d in all_dates:
+            for aid in resolved_asset_ids:
+                price_data[aid].append(prices_by_date_asset.get((d, aid)))
+
+        raw_price_df = pd.DataFrame(price_data, index=all_dates)
+        clean_price_df = raw_price_df.dropna(how="any").astype(float)
+        common_obs_count = len(clean_price_df)
 
     date_coverage = {
         "requested_start_date": portfolio.start_date.isoformat() if portfolio.start_date else None,
@@ -291,6 +415,9 @@ def _prepare_portfolio_market_data(
 
 def execute_portfolio_optimization(
     request: OptimizationRequest,
+    snapshot_price_df: pd.DataFrame | None = None,
+    snapshot_assets: list[str] | None = None,
+    snapshot_currency: str | None = None,
 ) -> OptimizationResponse:
     """
     Executes a complete, verified numerical portfolio optimization workflow:
@@ -325,6 +452,9 @@ def execute_portfolio_optimization(
         annualized=request.annualized,
         periods_per_year=request.periods_per_year,
         risk_free_rate=request.risk_free_rate,
+        snapshot_price_df=snapshot_price_df,
+        snapshot_assets=snapshot_assets,
+        snapshot_currency=snapshot_currency,
     )
 
     if prep_errors or resolved_asset_ids is None or ret_df is None or mu_calc is None or cov_calc is None or asset_id_map is None:

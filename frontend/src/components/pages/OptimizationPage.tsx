@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../../api/client';
 import { useDataset } from '../../context/DatasetContext';
+import { SnapshotSelector } from '../common/SnapshotSelector';
 import type {
   OptimizationObjective,
   OptimizationRequest,
@@ -43,6 +44,11 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
   const [runsError, setRunsError] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
+  const [selectedSnapshotId, setSelectedSnapshotId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedSnapshotId(null);
+  }, [currentDataset?.dataset_id]);
 
   const loadOptimizationRuns = async () => {
     if (typeof apiClient.listOptimizationRuns !== 'function') return;
@@ -109,7 +115,8 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
       if (typeof apiClient.createOptimizationRun === 'function') {
         const savedRun = await apiClient.createOptimizationRun(
           request,
-          initialPortfolio?.portfolio_id ?? null
+          initialPortfolio?.portfolio_id ?? null,
+          selectedSnapshotId
         );
         if (savedRun.status === 'failed' || !savedRun.optimization_result?.is_success) {
           setSolverError(savedRun.error_message || 'Numerical solver failed to find feasible allocation.');
@@ -247,7 +254,16 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
             </div>
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+          <div style={{ marginTop: '12px' }}>
+            <SnapshotSelector
+              datasetId={currentDataset.dataset_id}
+              selectedSnapshotId={selectedSnapshotId}
+              onSelectSnapshot={(id) => setSelectedSnapshotId(id)}
+              disabled={isSolving}
+            />
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '12px' }}>
             <button
               type="submit"
               disabled={isSolving}
@@ -453,6 +469,7 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
                 <tr>
                   <th>Objective</th>
                   <th>Method</th>
+                  <th>Snapshot</th>
                   <th>Status</th>
                   <th className="num-cell">Exp. Return</th>
                   <th className="num-cell">Sharpe</th>
@@ -471,6 +488,15 @@ export const OptimizationPage: React.FC<OptimizationPageProps> = ({
                     >
                       <td style={{ fontWeight: 600 }}>{run.optimization_objective}</td>
                       <td className="font-mono" style={{ fontSize: '12px' }}>{run.optimization_method}</td>
+                      <td className="font-mono" style={{ fontSize: '11px' }}>
+                        {run.snapshot_id ? (
+                          <span className="badge badge-info" title={run.snapshot_id}>
+                            {run.snapshot_id.slice(0, 8)}
+                          </span>
+                        ) : (
+                          <span style={{ color: 'var(--text-dim)' }}>Operational</span>
+                        )}
+                      </td>
                       <td>
                         <span className={`badge ${run.status === 'completed' ? 'badge-success' : 'badge-danger'}`}>
                           {run.status} ({run.solver_status})

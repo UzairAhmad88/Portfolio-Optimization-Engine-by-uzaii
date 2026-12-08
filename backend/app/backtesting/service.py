@@ -58,6 +58,7 @@ def execute_backtest(
                 min_required_observations=request.training_window + 2
                 if request.strategy_type == "walk_forward_optimization"
                 else 2,
+                expected_dataset_id=request.dataset_id,
             )
         )
         snapshot_used_id = request.snapshot_id
@@ -90,6 +91,7 @@ def execute_backtest(
                 min_required_observations=request.training_window + 2
                 if request.strategy_type == "walk_forward_optimization"
                 else 2,
+                expected_dataset_id=request.dataset_id,
             )
         )
         snapshot_used_id = snap.id

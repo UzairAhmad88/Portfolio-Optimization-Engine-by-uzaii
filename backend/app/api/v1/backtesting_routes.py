@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.api.v1.snapshot_errors import snapshot_error_to_http_exception
 from app.auth.dependencies import get_current_active_user
 from app.backtesting.models import (
     BacktestListItem,
@@ -24,6 +25,7 @@ from app.backtesting.service import (
 )
 from app.db.models import UserModel
 from app.db.session import get_db
+from app.market_data.snapshot_service import SnapshotError
 
 router = APIRouter(prefix="/backtests", tags=["Backtesting & Simulation"])
 
@@ -47,6 +49,8 @@ async def create_backtest(
             current_user=current_user,
             session=session,
         )
+    except SnapshotError as exc:
+        raise snapshot_error_to_http_exception(exc) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

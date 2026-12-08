@@ -9,9 +9,11 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
+from app.api.v1.snapshot_errors import snapshot_error_to_http_exception
 from app.auth.dependencies import get_current_active_user
 from app.db.models import UserModel
 from app.db.session import get_db
+from app.market_data.snapshot_service import SnapshotError
 from app.portfolio.optimization_run_service import (
     OptimizationRunCreateRequest,
     OptimizationRunResponse,
@@ -36,7 +38,10 @@ def create_optimization_run_route(
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
     session: Annotated[Session, Depends(get_db)],
 ) -> OptimizationRunResponse:
-    return create_persisted_optimization_run(session, current_user, request)
+    try:
+        return create_persisted_optimization_run(session, current_user, request)
+    except SnapshotError as exc:
+        raise snapshot_error_to_http_exception(exc) from exc
 
 
 @router.get(

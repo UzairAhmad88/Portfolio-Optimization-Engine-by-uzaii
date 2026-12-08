@@ -14,9 +14,12 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 import json
+import math
 from typing import Any, Iterable
 from uuid import uuid4
 
+from fastapi import HTTPException
+import numpy as np
 import pandas as pd
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -239,47 +242,44 @@ def create_dataset_snapshot(
     return snapshot
 
 
-def resolve_snapshot_price_panel(
-    snapshot_id: str,
-    user: UserModel,
-    session: Session,
-    requested_assets: list[str] | None = None,
-    start_date: date | str | None = None,
-    end_date: date | str | None = None,
-    adjustment_type: str = "total",  # "total", "split_only", "unadjusted"
-    min_required_observations: int = 2,
-) -> tuple[pd.DataFrame, list[str], str, int, dict[str, Any]]:
+def _verify_and_deserialize_snapshot(
+    snapshot: DatasetSnapshotModel,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], str]:
     """
-    Reconstructs the frozen historical input panel using ONLY the snapshot's captured
-    materialized data and verifies cryptographic composite manifest integrity.
-
-    Guarantees:
-    - Never falls back to mutable current operational tables.
-    - Fails closed with SnapshotIntegrityError if the payload was altered or corrupted.
-    - Fully decoupled from subsequent operational price updates, additions, or deletes.
-    - Returns synchronized pd.DataFrame with attached snapshot provenance metadata.
+    Validates snapshot manifest metadata, deserializes frozen payload, and verifies
+    cryptographic composite and sub-component SHA-256 digests. Fails closed on any
+    missing, malformed, or tampered data.
     """
-    # 1. Fetch snapshot record
-    snapshot = session.get(DatasetSnapshotModel, snapshot_id)
-    if snapshot is None:
-        raise SnapshotNotFoundError(f"Dataset snapshot '{snapshot_id}' not found.")
+    snapshot_id = snapshot.id
+    manifest_sha = (snapshot.manifest_sha256 or "").strip()
+    if len(manifest_sha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in manifest_sha):
+        raise SnapshotIntegrityError(
+            f"Snapshot '{snapshot_id}' has a missing or malformed manifest SHA-256."
+        )
 
-    # 2. Authorization check
-    if user.role != "admin" and snapshot.user_id and snapshot.user_id != user.id:
-        ds = session.get(DatasetModel, snapshot.dataset_id)
-        if not (ds and (ds.is_shared or ds.user_id == user.id or ds.user_id is None)):
-            raise SnapshotPermissionError(
-                f"User '{user.id}' is not authorized to access snapshot '{snapshot_id}'."
-            )
+    if not snapshot.manifest_json:
+        raise SnapshotIntegrityError(f"Snapshot '{snapshot_id}' lacks manifest metadata.")
+    try:
+        manifest_meta = json.loads(snapshot.manifest_json)
+    except Exception as exc:
+        raise SnapshotIntegrityError(
+            f"Snapshot '{snapshot_id}' has malformed manifest JSON."
+        ) from exc
+    if (
+        not isinstance(manifest_meta, dict)
+        or "bars_digest" not in manifest_meta
+        or "actions_digest" not in manifest_meta
+    ):
+        raise SnapshotIntegrityError(
+            f"Snapshot '{snapshot_id}' manifest metadata is missing required digest fields."
+        )
 
-    # 3. Fail closed if frozen payload is missing
     if not snapshot.frozen_payload_json:
         raise SnapshotIntegrityError(
             f"Snapshot '{snapshot_id}' lacks frozen payload. "
             f"Silent fallback to mutable operational data is strictly prohibited."
         )
 
-    # 4. Parse frozen payload
     try:
         frozen_bars, frozen_actions = deserialize_frozen_payload(snapshot.frozen_payload_json)
     except Exception as exc:
@@ -287,15 +287,34 @@ def resolve_snapshot_price_panel(
             f"Failed to deserialize frozen payload for snapshot '{snapshot_id}': {exc}"
         ) from exc
 
-    if not frozen_bars:
+    if not isinstance(frozen_bars, list) or not frozen_bars:
         raise SnapshotIntegrityError(
             f"Snapshot '{snapshot_id}' frozen payload contains no price bars."
         )
 
-    # 5. Cryptographic integrity verification against canonical manifest
-    manifest_meta = snapshot.get_manifest()
-    m_version = manifest_meta.get("manifest_version", DEFAULT_MANIFEST_VERSION)
+    required_bar_keys = ("ticker", "market", "date", "close", "currency")
+    for idx, bar in enumerate(frozen_bars):
+        if not isinstance(bar, dict):
+            raise SnapshotIntegrityError(
+                f"Snapshot '{snapshot_id}' frozen bar at index {idx} is not an object."
+            )
+        missing_keys = [k for k in required_bar_keys if k not in bar or bar[k] is None]
+        if missing_keys:
+            raise SnapshotIntegrityError(
+                f"Snapshot '{snapshot_id}' frozen bar at index {idx} is missing required fields: {missing_keys}."
+            )
+        try:
+            close_val = float(bar["close"])
+        except (TypeError, ValueError) as exc:
+            raise SnapshotIntegrityError(
+                f"Snapshot '{snapshot_id}' frozen bar at index {idx} has non-numeric close price."
+            ) from exc
+        if not math.isfinite(close_val):
+            raise SnapshotIntegrityError(
+                f"Snapshot '{snapshot_id}' frozen bar at index {idx} has non-finite close price."
+            )
 
+    m_version = str(manifest_meta.get("manifest_version") or DEFAULT_MANIFEST_VERSION)
     recomputed = build_dataset_manifest(
         dataset_id=snapshot.dataset_id,
         records=frozen_bars,
@@ -307,19 +326,75 @@ def resolve_snapshot_price_panel(
         manifest_version=m_version,
     )
 
-    if recomputed.manifest_sha256 != snapshot.manifest_sha256:
+    if recomputed.manifest_sha256 != manifest_sha:
         raise SnapshotIntegrityError(
-            f"Cryptographic integrity verification failed for snapshot '{snapshot_id}'. "
-            f"Expected SHA-256 '{snapshot.manifest_sha256}', computed '{recomputed.manifest_sha256}'."
+            f"Digest mismatch in snapshot '{snapshot_id}': Cryptographic integrity verification failed."
         )
 
     if (
-        recomputed.bars_digest != snapshot.get_manifest().get("bars_digest")
-        or recomputed.actions_digest != snapshot.get_manifest().get("actions_digest")
+        recomputed.bars_digest != manifest_meta.get("bars_digest")
+        or recomputed.actions_digest != manifest_meta.get("actions_digest")
     ):
         raise SnapshotIntegrityError(
             f"Sub-component composite digest mismatch in snapshot '{snapshot_id}'."
         )
+
+    return frozen_bars, frozen_actions, manifest_meta, m_version
+
+
+def resolve_snapshot_price_panel(
+    snapshot_id: str,
+    user: UserModel,
+    session: Session,
+    requested_assets: list[str] | None = None,
+    start_date: date | str | None = None,
+    end_date: date | str | None = None,
+    adjustment_type: str = "total",  # "total", "split_only", "unadjusted"
+    min_required_observations: int = 2,
+    expected_dataset_id: str | None = None,
+) -> tuple[pd.DataFrame, list[str], str, int, dict[str, Any]]:
+    """
+    Reconstructs the frozen historical input panel using ONLY the snapshot's captured
+    materialized data and verifies cryptographic composite manifest integrity.
+
+    Guarantees:
+    - Never falls back to mutable current operational tables.
+    - Enforces dataset ownership via check_dataset_access (including when snapshot.user_id is NULL).
+    - Validates expected_dataset_id binding when supplied.
+    - Fails closed with SnapshotIntegrityError if the payload or manifest was altered or corrupted.
+    - Returns synchronized pd.DataFrame with attached snapshot provenance metadata.
+    """
+    if user is None:
+        raise SnapshotPermissionError("Authenticated user is required to access snapshots.")
+
+    if not snapshot_id or not str(snapshot_id).strip():
+        raise SnapshotValidationError("A valid snapshot_id is required.")
+
+    # 1. Fetch snapshot record
+    snapshot = session.get(DatasetSnapshotModel, snapshot_id)
+    if snapshot is None:
+        raise SnapshotNotFoundError(f"Dataset snapshot '{snapshot_id}' not found.")
+
+    # 2. Enforce dataset authorization (always via check_dataset_access, even if snapshot.user_id is NULL)
+    try:
+        check_dataset_access(session, snapshot.dataset_id, user)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise SnapshotNotFoundError(
+                f"Dataset associated with snapshot '{snapshot_id}' was not found."
+            ) from exc
+        raise SnapshotPermissionError(
+            f"User '{user.id}' is not authorized to access snapshot '{snapshot_id}'."
+        ) from exc
+
+    # 3. Validate expected dataset binding after authorization
+    if expected_dataset_id is not None and snapshot.dataset_id != expected_dataset_id:
+        raise SnapshotValidationError(
+            f"Snapshot '{snapshot_id}' does not belong to dataset '{expected_dataset_id}'."
+        )
+
+    # 4. Verify manifest hash & deserialize frozen payload (fail closed, zero fallback)
+    frozen_bars, frozen_actions, _manifest_meta, m_version = _verify_and_deserialize_snapshot(snapshot)
 
     # 6. Parse date bounds
     start_d: date | None = None
@@ -444,6 +519,11 @@ def resolve_snapshot_price_panel(
     clean_price_df = matrix_df.dropna(how="any").astype(float)
     clean_price_df.sort_index(inplace=True)
 
+    if not np.isfinite(clean_price_df.to_numpy()).all():
+        raise SnapshotValidationError(
+            f"Snapshot '{snapshot_id}' resolved to non-finite price observations."
+        )
+
     if len(clean_price_df) < min_required_observations:
         raise SnapshotValidationError(
             f"Snapshot '{snapshot_id}' resolved to only {len(clean_price_df)} synchronized observations; "
@@ -509,39 +589,5 @@ def verify_snapshot_integrity(snapshot_id: str, session: Session) -> bool:
     if not snapshot:
         raise SnapshotNotFoundError(f"Snapshot '{snapshot_id}' not found.")
 
-    if not snapshot.frozen_payload_json:
-        raise SnapshotIntegrityError(f"Snapshot '{snapshot_id}' lacks frozen payload.")
-
-    try:
-        frozen_bars, frozen_actions = deserialize_frozen_payload(snapshot.frozen_payload_json)
-    except Exception as exc:
-        raise SnapshotIntegrityError(
-            f"Failed to deserialize frozen payload for snapshot '{snapshot_id}': {exc}"
-        ) from exc
-
-    if not frozen_bars:
-        raise SnapshotIntegrityError(
-            f"Snapshot '{snapshot_id}' frozen payload contains no price bars."
-        )
-
-    manifest_meta = snapshot.get_manifest()
-    m_version = manifest_meta.get("manifest_version", DEFAULT_MANIFEST_VERSION)
-
-    recomputed = build_dataset_manifest(
-        dataset_id=snapshot.dataset_id,
-        records=frozen_bars,
-        corporate_actions=frozen_actions,
-        as_of_date=snapshot.as_of_date,
-        calendar_version=snapshot.calendar_version,
-        adjustment_policy_version=snapshot.adjustment_policy_version,
-        point_in_time_status=snapshot.point_in_time_status,
-        manifest_version=m_version,
-    )
-
-    if recomputed.manifest_sha256 != snapshot.manifest_sha256:
-        raise SnapshotIntegrityError(
-            f"Digest mismatch in snapshot '{snapshot_id}': "
-            f"Expected {snapshot.manifest_sha256}, computed {recomputed.manifest_sha256}."
-        )
-
+    _verify_and_deserialize_snapshot(snapshot)
     return True

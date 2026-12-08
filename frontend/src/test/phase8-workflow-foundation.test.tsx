@@ -194,6 +194,20 @@ describe('Phase 8.2.1 Frontend Research Workflow Foundation', () => {
       created_at: '2026-01-02T00:00:00Z',
     };
 
+    const snapOpt: DatasetSnapshotResponse = {
+      id: 'snap-opt-1',
+      dataset_id: 'ds-opt',
+      tag: 'opt-frozen-v1',
+      snapshot_type: 'manual',
+      manifest_sha256: 'abcd'.repeat(16),
+      manifest: {},
+      point_in_time_status: 'verified_pass',
+      is_frozen: true,
+      total_bars_count: 100,
+      total_actions_count: 0,
+      created_at: '2026-01-01T00:00:00Z',
+    };
+    vi.spyOn(apiClient, 'listDatasetSnapshots').mockResolvedValue([snapOpt]);
     vi.spyOn(apiClient, 'listOptimizationRuns').mockResolvedValue([savedRun1]);
     const createRunSpy = vi.spyOn(apiClient, 'createOptimizationRun').mockResolvedValue(savedRun1);
     vi.spyOn(apiClient, 'deleteOptimizationRun').mockRejectedValue(new Error('Delete denied by server'));
@@ -225,10 +239,13 @@ describe('Phase 8.2.1 Frontend Research Workflow Foundation', () => {
     expect(screen.getAllByText('14.00%').length).toBeGreaterThanOrEqual(2);
     expect(createRunSpy).not.toHaveBeenCalled();
 
-    // Execute optimization passes portfolio_id = 'pf-123'
+    // Select snapshot and execute optimization -> passes portfolio_id = 'pf-123' and snapshot_id = 'snap-opt-1'
+    const snapSelect = await screen.findByLabelText(/Immutable Dataset Snapshot/i);
+    fireEvent.change(snapSelect, { target: { value: 'snap-opt-1' } });
     fireEvent.click(screen.getByRole('button', { name: /Solve Optimal Allocation/i }));
     await waitFor(() => expect(createRunSpy).toHaveBeenCalledTimes(1));
     expect(createRunSpy.mock.calls[0][1]).toBe('pf-123');
+    expect(createRunSpy.mock.calls[0][2]).toBe('snap-opt-1');
 
     // Failed delete shows inline runsError instead of unhandled rejection
     fireEvent.click(screen.getByTitle('Delete optimization run'));

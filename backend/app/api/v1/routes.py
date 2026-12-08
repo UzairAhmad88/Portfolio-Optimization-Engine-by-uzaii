@@ -26,6 +26,7 @@ from app.api.v1.robust_routes import router as robust_router
 from app.api.v1.risk_simulation_routes import router as risk_simulation_router
 from app.api.v1.scenario_routes import router as scenario_router
 from app.api.v1.reporting_routes import router as reporting_router
+from app.api.v1.snapshot_errors import snapshot_error_to_http_exception
 from app.api.v1.schemas import (
     CorporateActionCreate,
     CorporateActionResponse,
@@ -701,12 +702,10 @@ async def create_dataset_snapshot_route(
             total_actions_count=snapshot.total_actions_count,
             created_at=snapshot.created_at.isoformat(),
         )
-    except SnapshotValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
-    except (SnapshotNotFoundError, DatasetNotFoundError) as exc:
+    except SnapshotError as exc:
+        raise snapshot_error_to_http_exception(exc) from exc
+    except DatasetNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
-    except SnapshotPermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
 
 
 @router.get(
@@ -806,5 +805,5 @@ async def verify_snapshot_integrity_route(
             manifest_sha256=snapshot.manifest_sha256,
             message="Snapshot integrity successfully verified against canonical observation manifest.",
         )
-    except SnapshotIntegrityError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+    except SnapshotError as exc:
+        raise snapshot_error_to_http_exception(exc) from exc

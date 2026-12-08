@@ -7,7 +7,9 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.v1.routes import router as v1_router
+from app.api.v1.snapshot_errors import snapshot_error_to_http_exception
 from app.db.session import init_db
+from app.market_data.snapshot_service import SnapshotError
 
 logger = logging.getLogger("app.main")
 
@@ -70,6 +72,15 @@ async def add_security_headers(request: Request, call_next):
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     return response
+
+
+@app.exception_handler(SnapshotError)
+async def snapshot_domain_exception_handler(request: Request, exc: SnapshotError) -> JSONResponse:
+    http_exc = snapshot_error_to_http_exception(exc)
+    return JSONResponse(
+        status_code=http_exc.status_code,
+        content={"detail": http_exc.detail},
+    )
 
 
 @app.exception_handler(Exception)

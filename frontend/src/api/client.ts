@@ -1176,7 +1176,8 @@ export const apiClient = {
 
   async createOptimizationRun(
     optimizationRequest: OptimizationRequest,
-    portfolioId?: string | null
+    portfolioId?: string | null,
+    snapshotId?: string | null
   ): Promise<OptimizationRunResponse> {
     const res = await secureFetch(`${BASE_URL}/optimization-runs`, {
       method: 'POST',
@@ -1184,6 +1185,7 @@ export const apiClient = {
       body: JSON.stringify({
         optimization_request: optimizationRequest,
         portfolio_id: portfolioId ?? null,
+        snapshot_id: snapshotId ?? null,
       }),
     });
     return handleResponse<OptimizationRunResponse>(res);

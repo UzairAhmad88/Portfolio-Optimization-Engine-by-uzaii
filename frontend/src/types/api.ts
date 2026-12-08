@@ -53,6 +53,7 @@ export interface OptimizationRunResponse {
   user_id: string;
   portfolio_id?: string | null;
   dataset_id?: string | null;
+  snapshot_id?: string | null;
   dataset_hash?: string | null;
   optimization_method: string;
   optimization_objective: string;
